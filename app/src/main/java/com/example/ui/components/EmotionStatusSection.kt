@@ -39,6 +39,7 @@ import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.Public
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.ui.platform.testTag
 import androidx.compose.material3.Icon
@@ -46,6 +47,7 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -105,12 +107,14 @@ fun EmotionStatusSection(
     pendingReappraisals: List<PendingReappraisalEntity> = emptyList(),
     onAddTrigger: ((String) -> Unit)? = null,
     onDeleteTrigger: ((Long) -> Unit)? = null,
+    onResetDynamicDifficulty: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val emotion = remember(bot.emotionState) { EmotionState.fromJson(bot.emotionState) }
     val isUniverse = bot.mode == "universe"
     val worldState = remember(bot.worldAtmosphere) { WorldState.fromJson(bot.worldAtmosphere) }
     var showTimeline by remember { mutableStateOf(false) }
+    val isDynamicDifficultyEnabled by com.example.util.AppFeatureFlags.dynamicDifficulty.collectAsStateWithLifecycle()
 
     MorCamGlassCard(
         modifier = modifier,
@@ -238,6 +242,104 @@ fun EmotionStatusSection(
         }
 
         Spacer(modifier = Modifier.height(12.dp))
+
+        // Dynamic Difficulty Calibration Card (reactive to AppFeatureFlags.dynamicDifficulty)
+        if (isDynamicDifficultyEnabled) {
+            val multiplier = bot.baseAffectionDifficulty.toFloat().coerceIn(0.50f, 2.50f)
+            val tierLabel = remember(multiplier) {
+                com.example.util.DynamicDifficultyCalibrator.resolveTierLabelTr(multiplier)
+            }
+            val lastReason = remember(bot.id, bot.baseAffectionDifficulty) {
+                com.example.util.DynamicDifficultyCalibrator.getLastCalibrationReason(bot.id)
+            }
+            val formattedMult = remember(multiplier) {
+                String.format(java.util.Locale.US, "%.2fx", multiplier)
+            }
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(Brush.horizontalGradient(listOf(Color(0x881F0C42), Color(0x9912062B))))
+                    .border(0.9.dp, MorCamTokens.SubtleRimGradient, RoundedCornerShape(14.dp))
+                    .padding(horizontal = 12.dp, vertical = 10.dp)
+                    .testTag("dynamic_difficulty_card"),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = "⚖️ Dinamik Zorluk Kalibrasyonu",
+                        fontFamily = LiterarySerifFontFamily,
+                        color = MorCamTokens.LavenderLight,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(50))
+                            .background(Brush.horizontalGradient(listOf(Color(0x887C3AED), Color(0x884C1D95))))
+                            .border(0.85.dp, MorCamTokens.RimGradient, RoundedCornerShape(50))
+                            .padding(horizontal = 9.dp, vertical = 3.dp)
+                    ) {
+                        Text(
+                            text = "$formattedMult · $tierLabel",
+                            fontFamily = InterFontFamily,
+                            color = MorCamTokens.SilverLavenderBright,
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+                if (lastReason.isNotBlank()) {
+                    Text(
+                        text = "Son kalibrasyon: $lastReason",
+                        fontFamily = InterFontFamily,
+                        color = MorCamTokens.LavenderMuted,
+                        fontSize = 10.2.sp,
+                        lineHeight = 14.sp
+                    )
+                }
+                if (onResetDynamicDifficulty != null && kotlin.math.abs(multiplier - 1.0f) > 0.01f) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(50))
+                                .background(Color(0x444C1D95))
+                                .border(0.8.dp, Color(0x88D8B4FE), RoundedCornerShape(50))
+                                .clickable { onResetDynamicDifficulty() }
+                                .padding(horizontal = 10.dp, vertical = 5.dp)
+                                .testTag("reset_dynamic_difficulty_button"),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Refresh,
+                                contentDescription = null,
+                                tint = Color(0xFFE9D5FF),
+                                modifier = Modifier.size(13.dp)
+                            )
+                            Text(
+                                text = "Varsayılana Sıfırla (1.0x)",
+                                fontFamily = InterFontFamily,
+                                color = Color(0xFFF3E8FF),
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
+        }
 
         // Main Metrics — cohesive lavender-amethyst-periwinkle-rose palette
         EmotionBarItem(

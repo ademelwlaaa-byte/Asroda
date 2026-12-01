@@ -209,6 +209,7 @@ fun BotListScreen(
     onImportPresetBot: ((BotEntity) -> Unit)? = null,
     onTogglePrivacy: ((BotEntity) -> Unit)? = null,
     onCloneBot: ((String) -> Unit)? = null,
+    onRenameBranch: ((String, String) -> Unit)? = null,
     lastMessagePreviewByBotId: Map<String, String> = emptyMap()
 ) {
     var showGlobalSettings by remember { mutableStateOf(false) }
@@ -1039,6 +1040,7 @@ fun BotListScreen(
                             onDeleteBot = onDeleteBot,
                             onTogglePrivacy = onTogglePrivacy,
                             onCloneBot = onCloneBot,
+                            onRenameBranch = onRenameBranch,
                             onOpenAidenMenu = { showAidenStoriesMenu = true },
                             onOpenSettings = { showGlobalSettings = true },
                             onNewBot = onNewBot,
@@ -1310,6 +1312,7 @@ fun ChatsTabContent(
     onDeleteBot: (String) -> Unit,
     onTogglePrivacy: ((BotEntity) -> Unit)? = null,
     onCloneBot: ((String) -> Unit)? = null,
+    onRenameBranch: ((String, String) -> Unit)? = null,
     onOpenAidenMenu: (() -> Unit)? = null,
     onOpenSettings: () -> Unit,
     onNewBot: (() -> Unit)? = null,
@@ -1345,9 +1348,33 @@ fun ChatsTabContent(
         }
     }
 
-    val filteredBots = remember(chatsOnlyList, searchQuery, selectedFilter, sortMode, favoriteBotIds) {
+    var branchTreeRootId by remember { mutableStateOf<String?>(null) }
+
+    val chatsIdSet = remember(chatsOnlyList) { chatsOnlyList.map { it.id }.toSet() }
+    val branchCountByRootId = remember(chatsOnlyList) {
+        val counts = mutableMapOf<String, Int>()
+        chatsOnlyList.forEach { b ->
+            if (b.parentBotId.isNotBlank()) {
+                val rootKey = b.rootBotId.ifBlank { b.parentBotId }
+                counts[rootKey] = (counts[rootKey] ?: 0) + 1
+            }
+        }
+        counts
+    }
+
+    val filteredBots = remember(chatsOnlyList, chatsIdSet, searchQuery, selectedFilter, sortMode, favoriteBotIds) {
         val base = chatsOnlyList.filter { bot ->
-            val matchesQuery = com.example.util.BotSearchFilterHelper.matches(bot, searchQuery)
+            // Hide child branches from the flat main list when their root card is visible and not searching,
+            // so root cards stay clean with a clickable "🌿 +N dal" pill.
+            val rootKey = bot.rootBotId.ifBlank { bot.parentBotId }
+            val hideGroupedBranch = searchQuery.isBlank() &&
+                bot.parentBotId.isNotBlank() &&
+                rootKey in chatsIdSet &&
+                !favoriteBotIds.contains(bot.id)
+            if (hideGroupedBranch) return@filter false
+
+            val matchesQuery = com.example.util.BotSearchFilterHelper.matches(bot, searchQuery) ||
+                (searchQuery.isNotBlank() && bot.branchLabel.contains(searchQuery, ignoreCase = true))
 
             val matchesFilter = when (selectedFilter) {
                 "favorites" -> favoriteBotIds.contains(bot.id)
@@ -2038,7 +2065,9 @@ fun ChatsTabContent(
                     frostedBackdrop = resolvedBackdrop,
                     scrollSync = scrollSync,
                     staggerIndex = idx,
-                    lastMessagePreview = lastMessagePreviewByBotId[bot.id]
+                    lastMessagePreview = lastMessagePreviewByBotId[bot.id],
+                    branchCount = branchCountByRootId[bot.id] ?: 0,
+                    onOpenBranchTree = { rootBot -> branchTreeRootId = rootBot.id }
                 )
             }
         }
@@ -2214,6 +2243,36 @@ fun ChatsTabContent(
                     }
                 }
             }
+        }
+    }
+
+    val openRootId = branchTreeRootId
+    if (openRootId != null) {
+        val family = remember(chatsOnlyList, openRootId) {
+            chatsOnlyList.filter {
+                it.id == openRootId || it.rootBotId == openRootId || it.parentBotId == openRootId
+            }.sortedWith(
+                compareBy<BotEntity> { it.parentBotId.isNotBlank() }
+                    .thenBy { it.branchCreatedAt }
+            )
+        }
+        if (family.isNotEmpty()) {
+            ChatBranchTreeModal(
+                activeBotId = openRootId,
+                branchFamily = family,
+                messageCounts = emptyMap(),
+                onDismiss = { branchTreeRootId = null },
+                onSwitchBranch = { targetBotId ->
+                    branchTreeRootId = null
+                    onOpenBot(targetBotId)
+                },
+                onRenameBranch = { targetId, newLabel ->
+                    onRenameBranch?.invoke(targetId, newLabel)
+                },
+                onDeleteBranch = { targetId ->
+                    onDeleteBot(targetId)
+                }
+            )
         }
     }
 }

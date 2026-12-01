@@ -27,6 +27,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.ui.theme.LiterarySerifFontFamily
 import com.example.util.AppFeatureFlags
 
@@ -122,14 +123,18 @@ private fun FeatureToggleRow(
     spec: AppFeatureFlags.ToggleSpec,
     isExperimental: Boolean = false
 ) {
-    var checked by remember(spec.key) { mutableStateOf(spec.getter()) }
+    val reactiveFlow = remember(spec.key) { AppFeatureFlags.flowForKey(spec.key) }
+    val reactiveChecked by (reactiveFlow ?: kotlinx.coroutines.flow.MutableStateFlow(spec.getter()))
+        .collectAsStateWithLifecycle()
+    var fallbackChecked by remember(spec.key) { mutableStateOf(spec.getter()) }
+    val checked = if (reactiveFlow != null) reactiveChecked else fallbackChecked
 
     MorCamSwitchRow(
         title = spec.label,
         subtitle = spec.description,
         checked = checked,
         onCheckedChange = { v ->
-            checked = v
+            fallbackChecked = v
             spec.setter(v)
         },
         badge = if (isExperimental) "Beta" else null

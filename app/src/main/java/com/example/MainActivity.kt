@@ -186,7 +186,8 @@ fun EmochiAppMain(viewModel: EmochiViewModel) {
                     onImportData = { json, overwrite -> viewModel.importBackupJson(json, overwrite) },
                     onImportPresetBot = { viewModel.createPresetBot(it) },
                     onTogglePrivacy = { viewModel.updateBotProfile(it) },
-                    onCloneBot = { viewModel.cloneBot(it) }
+                    onCloneBot = { viewModel.cloneBot(it) },
+                    onRenameBranch = { botId, newLabel -> viewModel.renameBranch(botId, newLabel) }
                 )
             }
 

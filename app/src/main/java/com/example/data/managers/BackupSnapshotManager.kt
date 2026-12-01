@@ -17,6 +17,7 @@ import com.example.data.local.MemoryEventEntity
 import com.example.data.local.MemoryFactEntity
 import com.example.data.local.MemoryFragmentEntity
 import com.example.data.local.MessageEntity
+import com.example.data.local.MessageVersionEntity
 import com.example.data.local.MilestoneEntity
 import com.example.data.local.PendingReappraisalEntity
 import com.example.data.local.RoutineEntity
@@ -142,9 +143,11 @@ class BackupSnapshotManager(
         val affectionEventDao = db.affectionEventDao()
         val memoryFragmentDao = db.memoryFragmentDao()
         val sceneTemplateDao = db.sceneTemplateDao()
+        val messageVersionDao = db.messageVersionDao()
 
         val bots = botDao.getAllBotsList()
         val allMessages = mutableListOf<MessageEntity>()
+        val allMessageVersions = mutableListOf<MessageVersionEntity>()
         val allFacts = mutableListOf<MemoryFactEntity>()
         val allEvents = mutableListOf<MemoryEventEntity>()
         val allCheckpoints = mutableListOf<MemoryCheckpointEntity>()
@@ -164,6 +167,7 @@ class BackupSnapshotManager(
 
         for (b in bots) {
             allMessages.addAll(messageDao.getMessagesForBotList(b.id))
+            try { allMessageVersions.addAll(messageVersionDao.getAllVersionsForBot(b.id)) } catch (e: Exception) { Log.w(TAG, "Backup export failed for messageVersions(${b.id}): ${e.message}") }
             try { allFacts.addAll(memoryFactDao.getActiveFacts(b.id)) } catch (e: Exception) { Log.w(TAG, "Backup export failed for facts(${b.id}): ${e.message}") }
             try { allEvents.addAll(memoryEventDao.getActiveEvents(b.id)) } catch (e: Exception) { Log.w(TAG, "Backup export failed for events(${b.id}): ${e.message}") }
             try { allCheckpoints.addAll(memoryCheckpointDao.getCheckpointsForBot(b.id)) } catch (e: Exception) { Log.w(TAG, "Backup export failed for checkpoints(${b.id}): ${e.message}") }
@@ -234,7 +238,8 @@ class BackupSnapshotManager(
             emotionHistory = allEmotionHistory,
             affectionEvents = allAffectionEvents,
             memoryFragments = allMemoryFragments,
-            sceneTemplates = allSceneTemplates
+            sceneTemplates = allSceneTemplates,
+            messageVersions = allMessageVersions
         )
     }
 
@@ -327,6 +332,7 @@ class BackupSnapshotManager(
         val affectionEventDao = db.affectionEventDao()
         val sceneTemplateDao = db.sceneTemplateDao()
         val turnRollbackSnapshotDao = db.turnRollbackSnapshotDao()
+        val messageVersionDao = db.messageVersionDao()
 
         val existingSettings = try { settingsDao.getUserSettings() } catch (_: Exception) { null }
         val existingCustomProviders = try { customProviderDao.getAllProviders() } catch (_: Exception) { emptyList() }
@@ -374,6 +380,17 @@ class BackupSnapshotManager(
 
             for (b in snapshot.bots) botDao.insertOrUpdate(b)
             for (m in snapshot.messages) messageDao.insertMessage(m)
+            if (snapshot.messageVersions.isNotEmpty()) {
+                val validMessageIds = snapshot.messages.map { it.id }.toSet()
+                val botsWithVersions = snapshot.messageVersions.map { it.botId }.toSet()
+                if (!overwriteExisting) botsWithVersions.forEach { messageVersionDao.deleteVersionsForBot(it) }
+                val insertable = snapshot.messageVersions
+                    .filter { it.messageId in validMessageIds }
+                    .map { it.copy(id = 0L) }
+                if (insertable.isNotEmpty()) {
+                    messageVersionDao.insertVersions(insertable)
+                }
+            }
             settingsDao.insertOrUpdate(mergedSettings)
 
             if (snapshot.memoryFacts.isNotEmpty()) {

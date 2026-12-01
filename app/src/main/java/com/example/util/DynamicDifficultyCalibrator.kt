@@ -116,6 +116,33 @@ object DynamicDifficultyCalibrator {
     fun multiplierToResistance(multiplier: Float): Float =
         ((CEILING - multiplier.coerceIn(FLOOR, CEILING)) / (CEILING - FLOOR)).coerceIn(0f, 1f)
 
+    private val lastCalibrationReasonMap = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    fun recordLastCalibrationReason(botId: String, reason: String) {
+        if (botId.isBlank()) return
+        if (reason.isBlank()) lastCalibrationReasonMap.remove(botId)
+        else lastCalibrationReasonMap[botId] = reason
+    }
+
+    fun getLastCalibrationReason(botId: String): String =
+        lastCalibrationReasonMap[botId].orEmpty()
+
+    fun clearLastCalibrationReason(botId: String) {
+        lastCalibrationReasonMap.remove(botId)
+    }
+
+    /**
+     * Turkish tier label for UI display:
+     * Lower multiplier = higher emotional resistance ("Çetin" / "Zorlu"),
+     * Higher multiplier = softer emotional opening ("Dengeli" / "Yumuşak").
+     */
+    fun resolveTierLabelTr(multiplier: Float): String = when {
+        multiplier >= 1.35f -> "Yumuşak"
+        multiplier >= 0.95f -> "Dengeli"
+        multiplier >= 0.72f -> "Zorlu"
+        else -> "Çetin"
+    }
+
     /**
      * Effective difficulty multiplier respecting AppFeatureFlags.isDynamicDifficultyEnabled.
      * Returns strictly neutral 1.0f when dynamic difficulty is disabled.

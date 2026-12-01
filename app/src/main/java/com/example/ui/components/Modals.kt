@@ -762,7 +762,8 @@ fun BotQuickProfileSheet(
                 sensitiveTriggers = quickTriggers,
                 pendingReappraisals = quickReappraisals,
                 onAddTrigger = { kw -> quickVm.addSensitiveTrigger(bot.id, kw) },
-                onDeleteTrigger = { id -> quickVm.deleteSensitiveTrigger(bot.id, id) }
+                onDeleteTrigger = { id -> quickVm.deleteSensitiveTrigger(bot.id, id) },
+                onResetDynamicDifficulty = { quickVm.resetDynamicDifficulty(bot.id) }
             )
 
             com.example.ui.screens.StoryMilestoneTimelineCard(

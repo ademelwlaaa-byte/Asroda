@@ -76,4 +76,26 @@ interface MessageDao {
 
     @Query("UPDATE messages SET reaction = :reaction WHERE id = :msgId")
     suspend fun setMessageReaction(msgId: String, reaction: String)
+
+    @Query(
+        "SELECT * FROM messages WHERE botId = :botId AND timestamp < :beforeTimestamp " +
+            "AND LENGTH(TRIM(text)) > 0 AND text LIKE '%' || :keyword || '%' " +
+            "ORDER BY timestamp DESC LIMIT :limit"
+    )
+    suspend fun searchOlderMessages(
+        botId: String,
+        keyword: String,
+        beforeTimestamp: Long,
+        limit: Int = 6
+    ): List<MessageEntity>
+
+    @Query(
+        "SELECT * FROM messages WHERE botId = :botId AND timestamp < :beforeTimestamp " +
+            "AND LENGTH(TRIM(text)) > 0 ORDER BY timestamp DESC LIMIT :limit"
+    )
+    suspend fun getOlderMessagesSnapshot(
+        botId: String,
+        beforeTimestamp: Long,
+        limit: Int = 300
+    ): List<MessageEntity>
 }

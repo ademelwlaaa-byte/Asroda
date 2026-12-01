@@ -45,7 +45,8 @@ data class TurnRollbackSnapshotEntity(
     val createdCastIdsJson: String = "[]",
     val createdArchiveIdsJson: String = "[]",
     val createdEmotionHistoryIdsJson: String = "[]",
-    val createdAffectionEventIdsJson: String = "[]"
+    val createdAffectionEventIdsJson: String = "[]",
+    val preBaseAffectionDifficulty: Double = 1.0
 )
 
 @Dao

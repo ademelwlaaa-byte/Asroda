@@ -38,6 +38,35 @@ sealed class UiState {
     data class Chat(val botId: String) : UiState()
 }
 
+data class OlderVersionPreviewState(
+    val messageId: String,
+    val versionIndex: Int,
+    val versionCount: Int,
+    val text: String,
+    val provider: String
+)
+
+data class TokenContextMetrics(
+    val systemTokens: Int = 0,
+    val memoryTokens: Int = 0,
+    val messagesTokens: Int = 0,
+    val contextWindowTokens: Int = 128_000,
+    val lastPromptTokens: Int = 0,
+    val lastCandidateTokens: Int = 0,
+    val ragRouteMode: com.example.data.repository.MemoryEngine.RagRouteMode =
+        com.example.data.repository.MemoryEngine.RagRouteMode.HYBRID_FAST
+) {
+    val totalEstimatedTokens: Int
+        get() = (systemTokens + memoryTokens + messagesTokens).coerceAtLeast(lastPromptTokens)
+
+    val fillFraction: Float
+        get() = if (contextWindowTokens <= 0) 0f
+        else (totalEstimatedTokens.toFloat() / contextWindowTokens.toFloat()).coerceIn(0f, 1f)
+
+    val fillPercent: Int
+        get() = (fillFraction * 100f).toInt().coerceIn(0, 100)
+}
+
 class EmochiViewModel @JvmOverloads constructor(
     application: Application,
     val repository: EmochiRepository = com.example.EmochiApplication.getSharedRepository(application)
@@ -97,6 +126,29 @@ class EmochiViewModel @JvmOverloads constructor(
     private val templateCreationLock = java.util.concurrent.atomic.AtomicBoolean(false)
     private val _isCreatingFromTemplate = MutableStateFlow(false)
     val isCreatingFromTemplate: StateFlow<Boolean> = _isCreatingFromTemplate.asStateFlow()
+
+    // ── Response Version Previews (for non-latest messages) ──
+    private val _olderVersionPreviews = MutableStateFlow<Map<String, OlderVersionPreviewState>>(emptyMap())
+    val olderVersionPreviews: StateFlow<Map<String, OlderVersionPreviewState>> = _olderVersionPreviews.asStateFlow()
+
+    // ── Conversation Branching (Parallel Timelines) ──
+    private val _branchFamily = MutableStateFlow<List<BotEntity>>(emptyList())
+    val branchFamily: StateFlow<List<BotEntity>> = _branchFamily.asStateFlow()
+
+    private val _branchMessageCounts = MutableStateFlow<Map<String, Int>>(emptyMap())
+    val branchMessageCounts: StateFlow<Map<String, Int>> = _branchMessageCounts.asStateFlow()
+
+    // ── Scene Image Generation Status ──
+    private val _generatingSceneImageIds = MutableStateFlow<Set<String>>(emptySet())
+    val generatingSceneImageIds: StateFlow<Set<String>> = _generatingSceneImageIds.asStateFlow()
+
+    // ── Multi-Bot Scene Guests ──
+    private val _activeGuestBots = MutableStateFlow<List<BotEntity>>(emptyList())
+    val activeGuestBots: StateFlow<List<BotEntity>> = _activeGuestBots.asStateFlow()
+
+    // ── Live Token & Context Counter ──
+    private val _tokenContextMetrics = MutableStateFlow(TokenContextMetrics())
+    val tokenContextMetrics: StateFlow<TokenContextMetrics> = _tokenContextMetrics.asStateFlow()
 
     fun clearUtilityModelSelectionMessage() {
         _utilityModelSelectionMessage.value = null
@@ -538,16 +590,30 @@ class EmochiViewModel @JvmOverloads constructor(
         messagesForPrompt: List<MessageEntity>,
         literaryFramingMode: Boolean = false,
         timestampHint: Long = System.currentTimeMillis(),
-        beforeFinalPersist: (suspend () -> Unit)? = null
+        beforeFinalPersist: (suspend () -> Unit)? = null,
+        reuseMessageId: String? = null,
+        saveAsNewVersion: Boolean = false,
+        storageBotId: String = bot.id,
+        speakerBotId: String = "",
+        speakerName: String = "",
+        extraSystemDirective: String = "",
+        skipDynamicDifficultyUpdate: Boolean = false,
+        preserveExistingTimestamp: Long? = null
     ): Pair<MessageEntity, com.example.data.repository.AiReplyResult> {
-        val liveMsgId = UUID.randomUUID().toString()
-        val msgTimestamp = timestampHint.coerceAtLeast(System.currentTimeMillis())
-        var placeholderInserted = false
+        val isReuse = !reuseMessageId.isNullOrBlank()
+        val liveMsgId = reuseMessageId?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString()
+        val msgTimestamp = preserveExistingTimestamp ?: timestampHint.coerceAtLeast(System.currentTimeMillis())
+        var placeholderInserted = isReuse
         var latestVisibleText = ""
         var latestThinking = false
         var lastPublishMs = 0L
         var pendingFlushJob: kotlinx.coroutines.Job? = null
         val coalesceLock = Any()
+
+        if (isReuse) {
+            _streamingMsgId.value = liveMsgId
+            _streamingText.value = ""
+        }
 
         suspend fun ensurePlaceholderBubble() {
             if (!placeholderInserted) {
@@ -557,11 +623,13 @@ class EmochiViewModel @JvmOverloads constructor(
                 repository.saveMessage(
                     MessageEntity(
                         id = liveMsgId,
-                        botId = bot.id,
+                        botId = storageBotId,
                         role = "assistant",
                         text = "",
                         timestamp = msgTimestamp,
-                        status = "streaming"
+                        status = "streaming",
+                        speakerBotId = speakerBotId,
+                        speakerName = speakerName
                     )
                 )
             }
@@ -575,16 +643,20 @@ class EmochiViewModel @JvmOverloads constructor(
 
         try {
             val pairedUserMsgId = messagesForPrompt.lastOrNull { it.role == "user" }?.id.orEmpty()
-            repository.captureTurnPreSnapshot(
-                botId = bot.id,
-                messageId = liveMsgId,
-                userMessageId = pairedUserMsgId
-            )
+            if (!isReuse) {
+                repository.captureTurnPreSnapshot(
+                    botId = bot.id,
+                    messageId = liveMsgId,
+                    userMessageId = pairedUserMsgId
+                )
+            }
 
             val replyResult = repository.generateAiReplyStream(
                 bot = bot,
                 messages = messagesForPrompt,
                 literaryFramingMode = literaryFramingMode,
+                extraSystemDirective = extraSystemDirective,
+                skipDynamicDifficultyUpdate = skipDynamicDifficultyUpdate,
                 onFirstToken = {},
                 onResetVisibleStream = {
                     synchronized(coalesceLock) {
@@ -636,7 +708,7 @@ class EmochiViewModel @JvmOverloads constructor(
 
             val replyText = replyResult.replyText
             if (replyText.isBlank()) {
-                if (placeholderInserted) {
+                if (placeholderInserted && !isReuse) {
                     try { repository.deleteMessage(liveMsgId) } catch (_: Exception) {}
                 }
                 clearStreamingUiState()
@@ -647,19 +719,49 @@ class EmochiViewModel @JvmOverloads constructor(
                 _lastSystemPrompt.value = replyResult.systemPromptSnapshot
             }
 
+            _tokenContextMetrics.value = TokenContextMetrics(
+                systemTokens = replyResult.estimatedSystemTokens,
+                memoryTokens = replyResult.estimatedMemoryTokens,
+                messagesTokens = replyResult.estimatedMessagesTokens,
+                contextWindowTokens = replyResult.modelContextWindowTokens.coerceAtLeast(4_096),
+                lastPromptTokens = replyResult.turnPromptTokens,
+                lastCandidateTokens = replyResult.turnCandidateTokens,
+                ragRouteMode = replyResult.ragRouteMode
+            )
+
             beforeFinalPersist?.invoke()
 
             val sanitizedReply = com.example.util.ResponseSanitizer.sanitizeForDisplay(replyText).ifBlank { replyText }
-            val finalAiMsg = MessageEntity(
-                id = liveMsgId,
-                botId = bot.id,
-                role = "assistant",
-                text = sanitizedReply,
-                timestamp = msgTimestamp.coerceAtLeast(System.currentTimeMillis()),
-                status = "success",
-                provider = replyResult.usedProvider
-            )
-            repository.saveMessage(finalAiMsg)
+            val finalAiMsg = if (isReuse && saveAsNewVersion) {
+                repository.appendAndActivateMessageVersion(
+                    botId = storageBotId,
+                    messageId = liveMsgId,
+                    newText = sanitizedReply,
+                    newProvider = replyResult.usedProvider
+                ) ?: MessageEntity(
+                    id = liveMsgId,
+                    botId = storageBotId,
+                    role = "assistant",
+                    text = sanitizedReply,
+                    timestamp = msgTimestamp,
+                    status = "success",
+                    provider = replyResult.usedProvider,
+                    speakerBotId = speakerBotId,
+                    speakerName = speakerName
+                ).also { repository.saveMessage(it) }
+            } else {
+                MessageEntity(
+                    id = liveMsgId,
+                    botId = storageBotId,
+                    role = "assistant",
+                    text = sanitizedReply,
+                    timestamp = preserveExistingTimestamp ?: msgTimestamp.coerceAtLeast(System.currentTimeMillis()),
+                    status = "success",
+                    provider = replyResult.usedProvider,
+                    speakerBotId = speakerBotId,
+                    speakerName = speakerName
+                ).also { repository.saveMessage(it) }
+            }
             repository.finalizeTurnRollbackSnapshot(botId = bot.id, messageId = finalAiMsg.id)
             clearStreamingUiState()
             maybeAutoSpeakReply(finalAiMsg.id, sanitizedReply)
@@ -672,18 +774,20 @@ class EmochiViewModel @JvmOverloads constructor(
                 pendingFlushJob = null
             }
             val partial = com.example.util.ResponseSanitizer.sanitizeForDisplay(latestVisibleText).trim()
-            if (placeholderInserted) {
+            if (placeholderInserted && !isReuse) {
                 if (partial.length >= 8) {
                     kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
                         try {
                             repository.saveMessage(
                                 MessageEntity(
                                     id = liveMsgId,
-                                    botId = bot.id,
+                                    botId = storageBotId,
                                     role = "assistant",
                                     text = partial,
                                     timestamp = msgTimestamp,
-                                    status = "success"
+                                    status = "success",
+                                    speakerBotId = speakerBotId,
+                                    speakerName = speakerName
                                 )
                             )
                         } catch (_: Exception) {}
@@ -701,7 +805,7 @@ class EmochiViewModel @JvmOverloads constructor(
                 pendingFlushJob?.cancel()
                 pendingFlushJob = null
             }
-            if (placeholderInserted) {
+            if (placeholderInserted && !isReuse) {
                 try { repository.deleteMessage(liveMsgId) } catch (_: Exception) {}
             }
             clearStreamingUiState()
@@ -709,15 +813,41 @@ class EmochiViewModel @JvmOverloads constructor(
         }
     }
 
+    private fun refreshBranchFamily(botId: String) {
+        viewModelScope.launch {
+            try {
+                val family = repository.getBranchFamily(botId)
+                _branchFamily.value = family
+                _branchMessageCounts.value = repository.getMessageCountsForBots(family.map { it.id })
+            } catch (_: Exception) {}
+        }
+    }
+
+    private fun refreshActiveGuestBots(botId: String) {
+        viewModelScope.launch {
+            try {
+                val host = repository.getBot(botId)
+                val guestIds = com.example.data.managers.MultiBotSceneCoordinator.parseGuestBotIds(host?.activeGuestBotIdsJson)
+                val resolved = guestIds.mapNotNull { gid -> repository.getBot(gid) }
+                _activeGuestBots.value = resolved
+            } catch (_: Exception) {
+                _activeGuestBots.value = emptyList()
+            }
+        }
+    }
+
     private fun setActiveBotId(botId: String?) {
         if (_activeBotId.value != botId) {
             stopGeneration()
+            _olderVersionPreviews.value = emptyMap()
         }
         _activeBotId.value = botId
         EmochiRepository.activeBotId = botId
         if (botId != null) {
             loadEntityRelations(botId)
             loadEmotionalDefenseState(botId)
+            refreshBranchFamily(botId)
+            refreshActiveGuestBots(botId)
             viewModelScope.launch {
                 try {
                     repository.backfillAidenPresetCharactersIfEmpty(botId)
@@ -727,6 +857,9 @@ class EmochiViewModel @JvmOverloads constructor(
             _entityRelations.value = emptyList()
             _sensitiveTriggers.value = emptyList()
             _pendingReappraisals.value = emptyList()
+            _branchFamily.value = emptyList()
+            _branchMessageCounts.value = emptyMap()
+            _activeGuestBots.value = emptyList()
         }
     }
 
@@ -837,6 +970,7 @@ class EmochiViewModel @JvmOverloads constructor(
             stopGeneration()
             _archivedMemories.value = emptyList()
             _hiddenRagCount.value = 0
+            _hiddenRagFragments.value = emptyList()
             _memoryCommitNotice.value = null
         }
         _errorMessage.value = null
@@ -1080,9 +1214,13 @@ class EmochiViewModel @JvmOverloads constructor(
     private val _hiddenRagCount = MutableStateFlow(0)
     val hiddenRagCount: StateFlow<Int> = _hiddenRagCount.asStateFlow()
 
+    private val _hiddenRagFragments = MutableStateFlow<List<com.example.data.local.MemoryFragmentEntity>>(emptyList())
+    val hiddenRagFragments: StateFlow<List<com.example.data.local.MemoryFragmentEntity>> = _hiddenRagFragments.asStateFlow()
+
     private val postTurnExtractionJobs = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.Job>()
 
     private fun cancelPostTurnExtraction(botId: String) {
+        repository.utilityAiCoordinator.invalidateBot(botId)
         postTurnExtractionJobs.remove(botId)?.cancel()
     }
 
@@ -1090,6 +1228,42 @@ class EmochiViewModel @JvmOverloads constructor(
         viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
             try {
                 _hiddenRagCount.value = repository.getHiddenRagFragmentCount(botId)
+                _hiddenRagFragments.value = repository.getHiddenRagFragments(botId)
+            } catch (_: Exception) {}
+        }
+    }
+
+    fun promoteHiddenRagFragmentToVault(botId: String, fragment: com.example.data.local.MemoryFragmentEntity) {
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            try {
+                repository.promoteHiddenRagFragmentToVault(botId, fragment)
+                if (_activeBotId.value == botId) {
+                    _hiddenRagCount.value = repository.getHiddenRagFragmentCount(botId)
+                    _hiddenRagFragments.value = repository.getHiddenRagFragments(botId)
+                }
+            } catch (_: Exception) {}
+        }
+    }
+
+    fun deleteHiddenRagFragment(botId: String, fragmentId: Long) {
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            try {
+                repository.deleteHiddenRagFragment(botId, fragmentId)
+                if (_activeBotId.value == botId) {
+                    _hiddenRagCount.value = repository.getHiddenRagFragmentCount(botId)
+                    _hiddenRagFragments.value = repository.getHiddenRagFragments(botId)
+                }
+            } catch (_: Exception) {}
+        }
+    }
+
+    fun deleteArchivedMemoryRecord(botId: String, archiveId: Long) {
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            try {
+                repository.deleteArchivedMemoryRecord(botId, archiveId)
+                if (_activeBotId.value == botId) {
+                    _archivedMemories.value = repository.getArchivedMemories(botId)
+                }
             } catch (_: Exception) {}
         }
     }
@@ -1181,16 +1355,15 @@ class EmochiViewModel @JvmOverloads constructor(
         sourceMessageId: String? = null
     ) {
         if (bot.id.startsWith("book_") || bot.mode == "book") return
-        cancelPostTurnExtraction(bot.id)
-        val job = viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+        val job = repository.enqueueCoalescedPostTurnMemoryWork(
+            bot = bot,
+            recentMessages = allMsgs,
+            latestUserMsg = userText,
+            latestAiReply = aiReply,
+            scope = viewModelScope,
+            sourceMessageId = sourceMessageId
+        ) { summary ->
             try {
-                val summary = repository.extractAndCommitTurnMemories(
-                    bot = bot,
-                    recentMessages = allMsgs,
-                    latestUserMsg = userText,
-                    latestAiReply = aiReply,
-                    sourceMessageId = sourceMessageId
-                )
                 if (summary.hasAnyChange) {
                     emitMemoryCommitNotice(summary, bot.aiName)
                     if (_activeBotId.value == bot.id) {
@@ -1199,6 +1372,7 @@ class EmochiViewModel @JvmOverloads constructor(
                 }
                 if (_activeBotId.value == bot.id) {
                     _hiddenRagCount.value = repository.getHiddenRagFragmentCount(bot.id)
+                    _hiddenRagFragments.value = repository.getHiddenRagFragments(bot.id)
                 }
             } catch (ce: kotlinx.coroutines.CancellationException) {
                 throw ce
@@ -1206,7 +1380,9 @@ class EmochiViewModel @JvmOverloads constructor(
                 // Silent background extraction — never interrupts chat flow
             }
         }
-        postTurnExtractionJobs[bot.id] = job
+        if (job != null) {
+            postTurnExtractionJobs[bot.id] = job
+        }
     }
 
     private fun markSummarizationDone(botId: String, msgCount: Int) {
@@ -1250,25 +1426,74 @@ class EmochiViewModel @JvmOverloads constructor(
                     repository.saveMessage(userMsg)
 
                     val currentMsgs = repository.getMessageListForBot(botId)
+                    val previousAtmosphere = currentBot.worldAtmosphere
+                    val previousSceneTime = currentBot.sceneTime
 
-                    val (aiMsg, replyResult) = executeStreamingReplyAndPersist(
-                        bot = currentBot,
-                        messagesForPrompt = currentMsgs,
-                        timestampHint = now + 10L
+                    val activeGuests = if (AppFeatureFlags.isMultiBotSceneEnabled) {
+                        com.example.data.managers.MultiBotSceneCoordinator
+                            .parseGuestBotIds(currentBot.activeGuestBotIdsJson)
+                            .mapNotNull { gid -> repository.getBot(gid) }
+                    } else emptyList()
+
+                    val turnPlan = com.example.data.managers.MultiBotSceneCoordinator.planTurnSpeakers(
+                        hostBot = currentBot,
+                        guestBots = activeGuests,
+                        userMessageText = sanitizedText
                     )
-                    val replyText = aiMsg.text
+                    val allParticipants = listOf(currentBot) + activeGuests
+
+                    var runningMsgs = currentMsgs
+                    var primaryAiMsg: MessageEntity? = null
+                    var primaryReplyResult: com.example.data.repository.AiReplyResult? = null
+
+                    turnPlan.speakers.forEachIndexed { speakerIdx, speakerBot ->
+                        val isGuestTurn = speakerBot.id != currentBot.id
+                        val others = allParticipants.filter { it.id != speakerBot.id }
+                        val isolationDirective = if (allParticipants.size > 1) {
+                            com.example.data.managers.MultiBotSceneCoordinator.buildMultiBotIsolationDirective(
+                                speakingBot = speakerBot,
+                                otherParticipants = others,
+                                isGuestTurn = isGuestTurn
+                            )
+                        } else ""
+
+                        val (aiMsg, replyResult) = executeStreamingReplyAndPersist(
+                            bot = speakerBot,
+                            messagesForPrompt = runningMsgs,
+                            timestampHint = now + 10L + (speakerIdx * 25L),
+                            storageBotId = botId,
+                            speakerBotId = if (isGuestTurn) speakerBot.id else "",
+                            speakerName = if (isGuestTurn) speakerBot.aiName.ifBlank { speakerBot.universeName } else "",
+                            extraSystemDirective = isolationDirective
+                        )
+                        runningMsgs = runningMsgs + aiMsg
+                        if (!isGuestTurn) {
+                            primaryAiMsg = aiMsg
+                            primaryReplyResult = replyResult
+                        }
+                    }
 
                     val freshBot = repository.getBot(botId) ?: currentBot
                     repository.saveBot(freshBot.copy(updatedAt = System.currentTimeMillis()))
-                    replyResult.unlockedMilestone?.let { _milestoneEvent.tryEmit(it) }
+                    primaryReplyResult?.unlockedMilestone?.let { _milestoneEvent.tryEmit(it) }
 
-                    val finalMsgs = currentMsgs + aiMsg
-                    if (replyResult.memoryCommitSummary.hasAnyChange) {
-                        emitMemoryCommitNotice(replyResult.memoryCommitSummary, freshBot.aiName)
+                    val finalMsgs = runningMsgs
+                    if (primaryReplyResult?.memoryCommitSummary?.hasAnyChange == true) {
+                        emitMemoryCommitNotice(primaryReplyResult!!.memoryCommitSummary, freshBot.aiName)
                         loadArchivedMemories(botId)
                     }
-                    // Always pass freshBot (with this turn's updated storyDay, emotionState & worldAtmosphere!)
-                    schedulePostTurnMemoryExtraction(freshBot, finalMsgs, sanitizedText, replyText, sourceMessageId = aiMsg.id)
+                    val mainReplyMsg = primaryAiMsg ?: finalMsgs.lastOrNull { it.role == "assistant" }
+                    if (mainReplyMsg != null) {
+                        // Always pass freshBot (with this turn's updated storyDay, emotionState & worldAtmosphere!)
+                        schedulePostTurnMemoryExtraction(freshBot, finalMsgs, sanitizedText, mainReplyMsg.text, sourceMessageId = mainReplyMsg.id)
+                        maybeAutoGenerateSceneImage(
+                            bot = freshBot,
+                            messages = finalMsgs,
+                            previousAtmosphere = previousAtmosphere,
+                            previousSceneTime = previousSceneTime,
+                            targetMessage = mainReplyMsg
+                        )
+                    }
                     if (shouldRunSummarization(botId, finalMsgs.size)) {
                         repository.updateMemorySummaries(freshBot, finalMsgs)
                         markSummarizationDone(botId, finalMsgs.size)
@@ -1277,6 +1502,7 @@ class EmochiViewModel @JvmOverloads constructor(
                     // Y5 — Dinamik Zorluk Kalibrasyonu (her 20 mesajda bir)
                     if (DynamicDifficultyCalibrator.shouldRun(finalMsgs.size)) {
                         val calib = DynamicDifficultyCalibrator.calibrate(freshBot, finalMsgs)
+                        DynamicDifficultyCalibrator.recordLastCalibrationReason(botId, calib.reason)
                         if (kotlin.math.abs(calib.delta) > 0.001f) {
                             val updatedBot = repository.getBot(botId)
                             if (updatedBot != null) {
@@ -1375,13 +1601,16 @@ class EmochiViewModel @JvmOverloads constructor(
                         else Pair(msgs.subList(0, lastAssistantIndex), msgs[lastAssistantIndex])
                     }
 
-                    // Full atomic rollback of all memories, RAG fragments, Living Memories, milestones,
-                    // bot emotion/calendar/age, and side cast emotions from the regenerated message BEFORE regenerating!
+                    // Non-swipe Version Switching: NEVER delete targetMsg!
+                    // Archive original reply as version 0 if missing, then roll back pre-turn state
+                    // while preserving TurnRollbackSnapshotEntity for repeatable version switches.
                     if (targetMsg != null) {
+                        repository.ensureInitialMessageVersion(botId, targetMsg)
                         repository.rollbackMessageTurnData(
                             botId = botId,
                             targetMessageId = targetMsg.id,
-                            deleteTargetMessage = true
+                            deleteTargetMessage = false,
+                            preservePreTurnSnapshot = true
                         )
                         loadArchivedMemories(botId)
                         loadEntityRelations(botId)
@@ -1393,7 +1622,11 @@ class EmochiViewModel @JvmOverloads constructor(
                     val (aiMsg, replyResult) = executeStreamingReplyAndPersist(
                         bot = botToUse,
                         messagesForPrompt = remainingMsgs,
-                        timestampHint = System.currentTimeMillis()
+                        timestampHint = targetMsg?.timestamp ?: System.currentTimeMillis(),
+                        reuseMessageId = targetMsg?.id,
+                        saveAsNewVersion = targetMsg != null,
+                        skipDynamicDifficultyUpdate = true,
+                        preserveExistingTimestamp = targetMsg?.timestamp
                     )
                     replyResult.unlockedMilestone?.let { _milestoneEvent.tryEmit(it) }
                     val freshBot = repository.getBot(botId) ?: botToUse
@@ -1412,6 +1645,330 @@ class EmochiViewModel @JvmOverloads constructor(
                     _errorMessage.value = extractUserFriendlyErrorMessage(e)
                 }
             }
+        }
+    }
+
+    /**
+     * Switches between stored versions of an assistant message via explicit ‹ / › buttons
+     * (NO horizontal swipe).
+     * - For the latest assistant message: atomically rolls back previous active version side-effects,
+     *   activates the selected version text, and restores its post-turn emotion/world/calendar/cast snapshot.
+     * - For older messages (chat continued after): shows a non-destructive preview + Mor Cam action bar
+     *   allowing the user to fork a parallel branch from that version or read-only.
+     */
+    fun switchMessageVersion(msgId: String, targetIndex: Int) {
+        val botId = _activeBotId.value ?: return
+        if (_isSending.value || _streamingMsgId.value != null) return
+
+        viewModelScope.launch {
+            val msgs = repository.getMessageListForBot(botId)
+            val msg = msgs.firstOrNull { it.id == msgId } ?: return@launch
+            if (msg.versionCount <= 1) return@launch
+            val safeTarget = targetIndex.coerceIn(0, (msg.versionCount - 1).coerceAtLeast(0))
+            val isLatestAssistant = msgs.lastOrNull { it.role == "assistant" }?.id == msgId
+
+            if (isLatestAssistant) {
+                if (safeTarget == msg.activeVersionIndex) return@launch
+                _isSending.value = true
+                withSendLock {
+                    try {
+                        cancelPostTurnExtraction(botId)
+                        val switched = repository.switchLatestAssistantVersionAtomic(
+                            botId = botId,
+                            messageId = msgId,
+                            targetVersionIndex = safeTarget
+                        )
+                        if (switched != null) {
+                            _olderVersionPreviews.value = _olderVersionPreviews.value - msgId
+                            loadArchivedMemories(botId)
+                            loadEntityRelations(botId)
+                            loadHiddenRagCount(botId)
+                            loadEmotionalDefenseState(botId)
+                        }
+                    } catch (e: Exception) {
+                        _errorMessage.value = e.message ?: "Yanıt sürümü değiştirilemedi."
+                    }
+                }
+            } else {
+                // Older message: preview without mutating subsequent timeline
+                if (safeTarget == msg.activeVersionIndex) {
+                    _olderVersionPreviews.value = _olderVersionPreviews.value - msgId
+                    return@launch
+                }
+                val version = repository.getMessageVersion(msgId, safeTarget) ?: return@launch
+                _olderVersionPreviews.value = _olderVersionPreviews.value + (
+                    msgId to OlderVersionPreviewState(
+                        messageId = msgId,
+                        versionIndex = version.versionIndex,
+                        versionCount = msg.versionCount,
+                        text = version.text,
+                        provider = version.provider
+                    )
+                )
+            }
+        }
+    }
+
+    fun dismissOlderVersionPreview(msgId: String) {
+        _olderVersionPreviews.value = _olderVersionPreviews.value - msgId
+    }
+
+    fun forkFromPreviewedVersion(msgId: String) {
+        val preview = _olderVersionPreviews.value[msgId] ?: return
+        _olderVersionPreviews.value = _olderVersionPreviews.value - msgId
+        forkConversationAtMessage(
+            targetMessageId = msgId,
+            customBranchLabel = "Sürüm #${preview.versionIndex + 1} Dalı",
+            overrideTargetAssistantVersionIndex = preview.versionIndex
+        )
+    }
+
+    // ── AAA Conversation Branching ──
+
+    fun forkConversationAtMessage(
+        targetMessageId: String,
+        customBranchLabel: String = "",
+        overrideTargetAssistantVersionIndex: Int? = null,
+        onBranchCreated: ((BotEntity) -> Unit)? = null
+    ) {
+        val botId = _activeBotId.value ?: return
+        if (_isSending.value) return
+        viewModelScope.launch {
+            try {
+                cancelPostTurnExtraction(botId)
+                val forked = repository.forkConversationAtMessage(
+                    sourceBotId = botId,
+                    targetMessageId = targetMessageId,
+                    customBranchLabel = customBranchLabel,
+                    overrideTargetAssistantVersionIndex = overrideTargetAssistantVersionIndex
+                )
+                if (forked != null) {
+                    openBot(forked.id)
+                    refreshBranchFamily(forked.id)
+                    onBranchCreated?.invoke(forked)
+                }
+            } catch (e: Exception) {
+                _errorMessage.value = e.message ?: "Yeni sohbet dalı oluşturulamadı."
+            }
+        }
+    }
+
+    fun renameBranch(branchBotId: String, newLabel: String) {
+        viewModelScope.launch {
+            try {
+                repository.renameBranch(branchBotId, newLabel)
+                _activeBotId.value?.let { refreshBranchFamily(it) }
+            } catch (_: Exception) {}
+        }
+    }
+
+    fun deleteBranch(branchBotId: String) {
+        viewModelScope.launch {
+            val activeId = _activeBotId.value
+            val familyBefore = _branchFamily.value
+            val fallbackBotId = familyBefore.firstOrNull { it.id != branchBotId }?.id
+            repository.deleteBot(branchBotId)
+            if (activeId == branchBotId) {
+                if (fallbackBotId != null) {
+                    openBot(fallbackBotId)
+                } else {
+                    openMenu()
+                }
+            } else if (activeId != null) {
+                refreshBranchFamily(activeId)
+            }
+        }
+    }
+
+    fun loadBranchFamilyForBot(botId: String) {
+        refreshBranchFamily(botId)
+    }
+
+    // ── Scene Image Generation (Pollinations.ai Micro-WebP) ──
+
+    fun generateSceneImageForMessage(messageId: String, redraw: Boolean = false) {
+        val botId = _activeBotId.value ?: return
+        if (!AppFeatureFlags.isSceneImageEnabled) return
+        if (messageId in _generatingSceneImageIds.value) return
+
+        viewModelScope.launch {
+            _generatingSceneImageIds.value = _generatingSceneImageIds.value + messageId
+            try {
+                val bot = repository.getBot(botId) ?: return@launch
+                val msg = repository.getMessageListForBot(botId).firstOrNull { it.id == messageId } ?: return@launch
+                val settings = repository.getOrCreateSettings()
+                val nonce = if (redraw) (System.currentTimeMillis() % 10_000L).toInt() else 0
+                val result = com.example.util.SceneImageGenerator.generateAndCacheSceneImage(
+                    context = getApplication(),
+                    bot = bot,
+                    messageId = messageId,
+                    messageText = msg.text,
+                    retryNonce = nonce,
+                    utilityPromptCaller = { sysP, usrP ->
+                        repository.callUtilityLlm(
+                            settings = settings,
+                            systemPrompt = sysP,
+                            userMessage = usrP,
+                            botId = botId,
+                            maxTokens = 90,
+                            timeoutMs = 3500L
+                        )
+                    }
+                )
+                if (result.success) {
+                    repository.updateMessageSceneImage(
+                        messageId = messageId,
+                        sceneImagePath = result.filePath,
+                        sceneImagePrompt = result.promptUsed
+                    )
+                } else if (result.errorMessage.isNotBlank()) {
+                    _errorMessage.value = result.errorMessage
+                }
+            } catch (_: kotlinx.coroutines.CancellationException) {
+                // ignore
+            } catch (e: Exception) {
+                _errorMessage.value = e.message ?: "Sahne görseli üretilemedi."
+            } finally {
+                _generatingSceneImageIds.value = _generatingSceneImageIds.value - messageId
+            }
+        }
+    }
+
+    private fun maybeAutoGenerateSceneImage(
+        bot: BotEntity,
+        messages: List<MessageEntity>,
+        previousAtmosphere: String,
+        previousSceneTime: String,
+        targetMessage: MessageEntity
+    ) {
+        if (!AppFeatureFlags.isSceneImageEnabled) return
+        val shouldTrigger = com.example.util.SceneImageGenerator.shouldAutoTriggerSceneImage(
+            messages = messages,
+            previousAtmosphere = previousAtmosphere,
+            currentAtmosphere = bot.worldAtmosphere,
+            previousSceneTime = previousSceneTime,
+            currentSceneTime = bot.sceneTime,
+            latestAssistantText = targetMessage.text
+        )
+        if (shouldTrigger) {
+            generateSceneImageForMessage(targetMessage.id, redraw = false)
+        }
+    }
+
+    fun removeSceneImageForMessage(messageId: String) {
+        val botId = _activeBotId.value ?: return
+        viewModelScope.launch {
+            val msg = repository.getMessageListForBot(botId).firstOrNull { it.id == messageId } ?: return@launch
+            com.example.util.SceneImageGenerator.deleteSceneImageFile(msg.sceneImagePath)
+            repository.updateMessageSceneImage(messageId, "", "")
+        }
+    }
+
+    fun setSceneImageAsChatBackground(messageId: String) {
+        val botId = _activeBotId.value ?: return
+        viewModelScope.launch {
+            val bot = repository.getBot(botId) ?: return@launch
+            val msg = repository.getMessageListForBot(botId).firstOrNull { it.id == messageId } ?: return@launch
+            if (msg.sceneImagePath.isNotBlank()) {
+                repository.saveBot(bot.copy(chatBgUrl = msg.sceneImagePath, updatedAt = System.currentTimeMillis()))
+            }
+        }
+    }
+
+    // ── Multi-Bot Scene Controls ──
+
+    fun addGuestBotToScene(guestBotId: String) {
+        val hostBotId = _activeBotId.value ?: return
+        viewModelScope.launch {
+            val host = repository.getBot(hostBotId) ?: return@launch
+            val updatedJson = com.example.data.managers.MultiBotSceneCoordinator.addGuestBotId(
+                currentJson = host.activeGuestBotIdsJson,
+                hostBotId = hostBotId,
+                guestBotId = guestBotId
+            )
+            repository.updateBotGuestIds(hostBotId, updatedJson)
+            refreshActiveGuestBots(hostBotId)
+        }
+    }
+
+    fun removeGuestBotFromScene(guestBotId: String) {
+        val hostBotId = _activeBotId.value ?: return
+        viewModelScope.launch {
+            val host = repository.getBot(hostBotId) ?: return@launch
+            val updatedJson = com.example.data.managers.MultiBotSceneCoordinator.removeGuestBotId(
+                currentJson = host.activeGuestBotIdsJson,
+                hostBotId = hostBotId,
+                guestBotId = guestBotId
+            )
+            repository.updateBotGuestIds(hostBotId, updatedJson)
+            refreshActiveGuestBots(hostBotId)
+        }
+    }
+
+    fun triggerCrossTalkTurn() {
+        val botId = _activeBotId.value ?: return
+        if (_isSending.value || !AppFeatureFlags.isMultiBotSceneEnabled) return
+        _isSending.value = true
+
+        activeGenerationJob = viewModelScope.launch {
+            withSendLock {
+                try {
+                    _errorMessage.value = null
+                    val hostBot = repository.getBot(botId) ?: return@withSendLock
+                    val guests = com.example.data.managers.MultiBotSceneCoordinator
+                        .parseGuestBotIds(hostBot.activeGuestBotIdsJson)
+                        .mapNotNull { gid -> repository.getBot(gid) }
+                    if (guests.isEmpty()) return@withSendLock
+
+                    var runningMsgs = repository.getMessageListForBot(botId)
+                    val lastSpeakerId = runningMsgs.lastOrNull { it.role == "assistant" }
+                        ?.speakerBotId?.ifBlank { hostBot.id } ?: hostBot.id
+
+                    val speakers = com.example.data.managers.MultiBotSceneCoordinator.planCrossTalkSpeakers(
+                        hostBot = hostBot,
+                        guestBots = guests,
+                        lastSpeakerBotId = lastSpeakerId
+                    )
+                    val allParticipants = listOf(hostBot) + guests
+                    val baseTs = System.currentTimeMillis()
+
+                    speakers.forEachIndexed { idx, speakerBot ->
+                        val isGuestTurn = speakerBot.id != hostBot.id
+                        val others = allParticipants.filter { it.id != speakerBot.id }
+                        val isolationDirective = com.example.data.managers.MultiBotSceneCoordinator.buildMultiBotIsolationDirective(
+                            speakingBot = speakerBot,
+                            otherParticipants = others,
+                            isGuestTurn = isGuestTurn
+                        ) + "\n[SAHNE AKIŞI]: Kullanıcı sessizce izliyor; sahnedeki diğer karakterin son sözlerine veya hareketine doğal şekilde karşılık ver."
+
+                        val (aiMsg, _) = executeStreamingReplyAndPersist(
+                            bot = speakerBot,
+                            messagesForPrompt = runningMsgs,
+                            timestampHint = baseTs + (idx * 30L),
+                            storageBotId = botId,
+                            speakerBotId = if (isGuestTurn) speakerBot.id else "",
+                            speakerName = if (isGuestTurn) speakerBot.aiName.ifBlank { speakerBot.universeName } else "",
+                            extraSystemDirective = isolationDirective,
+                            skipDynamicDifficultyUpdate = true
+                        )
+                        runningMsgs = runningMsgs + aiMsg
+                    }
+                } catch (_: kotlinx.coroutines.CancellationException) {
+                    // stopped
+                } catch (e: Exception) {
+                    _errorMessage.value = extractUserFriendlyErrorMessage(e)
+                }
+            }
+        }
+    }
+
+    // ── Dynamic Difficulty Reset ──
+
+    fun resetDynamicDifficulty(botId: String) {
+        viewModelScope.launch {
+            try {
+                repository.resetDynamicDifficulty(botId)
+            } catch (_: Exception) {}
         }
     }
 

@@ -29,10 +29,13 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.Restore
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.filled.Timeline
 import androidx.compose.material.icons.outlined.StarBorder
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -66,8 +69,10 @@ fun NeuralVaultModal(
     bot: BotEntity,
     viewModel: com.example.ui.viewmodel.EmochiViewModel? = null,
     onDismiss: () -> Unit,
-    onSaveMemory: (BotEntity) -> Unit
+    onSaveMemory: (BotEntity) -> Unit,
+    onOpenMemoryTimeline: (() -> Unit)? = null
 ) {
+    val isMemoryTimelineEnabled by com.example.util.AppFeatureFlags.memoryTimeline.collectAsStateWithLifecycle()
     var keyword by remember { mutableStateOf("") }
     var category by remember { mutableStateOf("Bilgi (Core)") }
     var memoryText by remember { mutableStateOf("") }
@@ -93,6 +98,9 @@ fun NeuralVaultModal(
         .collectAsStateWithLifecycle(initialValue = com.example.data.repository.MemoryEngine.RagRouteMode.HYBRID_FAST)
     val hiddenRagCount by (viewModel?.hiddenRagCount ?: kotlinx.coroutines.flow.flowOf(0))
         .collectAsStateWithLifecycle(initialValue = 0)
+    val hiddenRagFragments by (viewModel?.hiddenRagFragments ?: kotlinx.coroutines.flow.flowOf(emptyList()))
+        .collectAsStateWithLifecycle(initialValue = emptyList())
+    var showBackgroundAndColdArchive by remember { mutableStateOf(false) }
 
     LaunchedEffect(bot.id) {
         // Silent, zero-clutter automatic self-healing (no extra UI buttons needed)
@@ -220,6 +228,15 @@ fun NeuralVaultModal(
                     onClick = {},
                     modifier = Modifier.testTag("rag_mode_badge")
                 )
+                if (isMemoryTimelineEnabled && onOpenMemoryTimeline != null) {
+                    MorCamChipPill(
+                        label = "⏳ Zaman Çizelgesi",
+                        selected = true,
+                        icon = Icons.Default.Timeline,
+                        onClick = { onOpenMemoryTimeline() },
+                        modifier = Modifier.testTag("open_memory_timeline_button")
+                    )
+                }
                 if (entityRelations.isNotEmpty()) {
                     MorCamChipPill(
                         label = "${entityRelations.size} İlişki Ağı",
@@ -915,6 +932,166 @@ fun NeuralVaultModal(
                                     isDestructive = true,
                                     modifier = Modifier.testTag("delete_relation_all_${rel.id}")
                                 )
+                            }
+                        }
+                    }
+                }
+
+                // Section 1.5: Collapsible L2 Hidden Background RAG + L3 Cold Archive Drawer (clean by default)
+                val backgroundArchiveTotal = hiddenRagFragments.size + archivedMemories.size
+                if (backgroundArchiveTotal > 0) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    MorCamGlassCard(
+                        cornerRadius = 16.dp,
+                        highlighted = showBackgroundAndColdArchive,
+                        paddingHorizontal = 12.dp,
+                        paddingVertical = 10.dp,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("background_cold_archive_section")
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { showBackgroundAndColdArchive = !showBackgroundAndColdArchive }
+                                .padding(vertical = 4.dp)
+                                .testTag("background_cold_archive_toggle"),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Arka Plan & Soğuk Arşiv ($backgroundArchiveTotal kayıt)",
+                                    fontFamily = InterFontFamily,
+                                    color = MorCamTokens.LavenderLight,
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Text(
+                                    text = "${hiddenRagFragments.size} gizli RAG • ${archivedMemories.size} soğuk arşiv (ana listeyi kirletmez)",
+                                    fontFamily = LiterarySerifFontFamily,
+                                    color = MorCamTokens.LavenderSoft,
+                                    fontSize = 11.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Icon(
+                                imageVector = if (showBackgroundAndColdArchive) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
+                                contentDescription = if (showBackgroundAndColdArchive) "Daralt" else "Genişlet",
+                                tint = MorCamTokens.LavenderLight,
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
+
+                        if (showBackgroundAndColdArchive) {
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                if (hiddenRagFragments.isNotEmpty()) {
+                                    Text(
+                                        text = "GİZLİ ARKA PLAN RAG (${hiddenRagFragments.size})",
+                                        fontFamily = InterFontFamily,
+                                        color = MorCamTokens.LavenderSoft,
+                                        fontSize = 10.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        letterSpacing = 0.6.sp
+                                    )
+                                    hiddenRagFragments.take(25).forEach { frag ->
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(12.dp))
+                                                .background(Color(0x3D1C0F33))
+                                                .border(
+                                                    width = 1.dp,
+                                                    color = Color(0x44A855F7),
+                                                    shape = RoundedCornerShape(12.dp)
+                                                )
+                                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = frag.content,
+                                                    fontFamily = LiterarySerifFontFamily,
+                                                    color = MorCamTokens.SilverLavenderBright,
+                                                    fontSize = 12.sp,
+                                                    maxLines = 3,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                            MorCamCircleIconButton(
+                                                icon = Icons.Default.Star,
+                                                contentDescription = "Vault'a Taşı (Önemli Yap)",
+                                                onClick = { viewModel?.promoteHiddenRagFragmentToVault(bot.id, frag) },
+                                                size = 48.dp,
+                                                modifier = Modifier.testTag("promote_rag_fragment_${frag.id}")
+                                            )
+                                            MorCamCircleIconButton(
+                                                icon = Icons.Default.Delete,
+                                                contentDescription = "Gizli Kaydı Sil",
+                                                onClick = { viewModel?.deleteHiddenRagFragment(bot.id, frag.id) },
+                                                size = 48.dp,
+                                                isDestructive = true,
+                                                modifier = Modifier.testTag("delete_rag_fragment_${frag.id}")
+                                            )
+                                        }
+                                    }
+                                }
+
+                                if (archivedMemories.isNotEmpty()) {
+                                    Text(
+                                        text = "SOĞUK ARŞİV (${archivedMemories.size})",
+                                        fontFamily = InterFontFamily,
+                                        color = MorCamTokens.LavenderSoft,
+                                        fontSize = 10.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        letterSpacing = 0.6.sp
+                                    )
+                                    archivedMemories.take(25).forEach { arch ->
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(12.dp))
+                                                .background(Color(0x331C0F33))
+                                                .border(
+                                                    width = 1.dp,
+                                                    color = Color(0x44A855F7),
+                                                    shape = RoundedCornerShape(12.dp)
+                                                )
+                                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = arch.content,
+                                                    fontFamily = LiterarySerifFontFamily,
+                                                    color = MorCamTokens.SilverLavenderBright.copy(alpha = 0.9f),
+                                                    fontSize = 12.sp,
+                                                    maxLines = 3,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                            MorCamCircleIconButton(
+                                                icon = Icons.Default.Restore,
+                                                contentDescription = "Vault'a Taşı (Geri Yükle)",
+                                                onClick = { viewModel?.restoreArchivedMemory(bot.id, arch) },
+                                                size = 48.dp,
+                                                modifier = Modifier.testTag("restore_cold_archive_${arch.id}")
+                                            )
+                                            MorCamCircleIconButton(
+                                                icon = Icons.Default.Delete,
+                                                contentDescription = "Arşiv Kaydını Sil",
+                                                onClick = { viewModel?.deleteArchivedMemoryRecord(bot.id, arch.id) },
+                                                size = 48.dp,
+                                                isDestructive = true,
+                                                modifier = Modifier.testTag("delete_cold_archive_${arch.id}")
+                                            )
+                                        }
+                                    }
+                                }
                             }
                         }
                     }

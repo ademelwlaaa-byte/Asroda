@@ -1285,7 +1285,22 @@ internal fun ChatScreenOverlaysHost(
     onDismissStarredSheet: () -> Unit,
     onJumpToMessage: (String) -> Unit,
     onSaveBotProfile: (BotEntity, List<KeyCharacter>) -> Unit,
-    onResetChat: (Boolean) -> Unit
+    onResetChat: (Boolean) -> Unit,
+    onOpenMemoryTimeline: (() -> Unit)? = null,
+    branchTargetMessageId: String? = null,
+    onDismissBranchDialog: () -> Unit = {},
+    onConfirmCreateBranch: ((messageId: String, label: String) -> Unit)? = null,
+    showGuestBotPicker: Boolean = false,
+    allUserBots: List<BotEntity> = emptyList(),
+    activeGuestBots: List<BotEntity> = emptyList(),
+    onDismissGuestBotPicker: () -> Unit = {},
+    onAddGuestBot: ((String) -> Unit)? = null,
+    onRemoveGuestBot: ((String) -> Unit)? = null,
+    inspectingSceneImageMessage: MessageEntity? = null,
+    onDismissSceneImageInspect: () -> Unit = {},
+    onSetSceneImageAsBg: ((String) -> Unit)? = null,
+    onRedrawSceneImage: ((String) -> Unit)? = null,
+    onRemoveSceneImage: ((String) -> Unit)? = null
 ) {
     val clipboardManager = LocalClipboardManager.current
     val context = LocalContext.current
@@ -1323,7 +1338,13 @@ internal fun ChatScreenOverlaysHost(
             bot = bot,
             viewModel = viewModel,
             onDismiss = onDismissQuickNeuralVault,
-            onSaveMemory = { updatedBot -> onSaveBotProfile(updatedBot, keyCharacters) }
+            onSaveMemory = { updatedBot -> onSaveBotProfile(updatedBot, keyCharacters) },
+            onOpenMemoryTimeline = onOpenMemoryTimeline?.let { openTl ->
+                {
+                    onDismissQuickNeuralVault()
+                    openTl()
+                }
+            }
         )
     }
 
@@ -1386,6 +1407,306 @@ internal fun ChatScreenOverlaysHost(
                 android.widget.Toast.makeText(context, "Tüm sohbet metni panoya kopyalandı!", android.widget.Toast.LENGTH_SHORT).show()
             }
         )
+    }
+
+    if (branchTargetMessageId != null && onConfirmCreateBranch != null) {
+        ChatBranchConfirmDialog(
+            targetMessageId = branchTargetMessageId,
+            onDismiss = onDismissBranchDialog,
+            onConfirm = { label -> onConfirmCreateBranch(branchTargetMessageId, label) }
+        )
+    }
+
+    if (showGuestBotPicker && onAddGuestBot != null && onRemoveGuestBot != null) {
+        ChatMultiBotGuestPickerDialog(
+            hostBotId = bot.id,
+            allUserBots = allUserBots,
+            activeGuestBots = activeGuestBots,
+            onAddGuest = onAddGuestBot,
+            onRemoveGuest = onRemoveGuestBot,
+            onDismiss = onDismissGuestBotPicker
+        )
+    }
+
+    if (inspectingSceneImageMessage != null && inspectingSceneImageMessage.sceneImagePath.isNotBlank()) {
+        ChatSceneImageFullscreenDialog(
+            msg = inspectingSceneImageMessage,
+            onDismiss = onDismissSceneImageInspect,
+            onSetAsBackground = {
+                onSetSceneImageAsBg?.invoke(inspectingSceneImageMessage.id)
+                onDismissSceneImageInspect()
+            },
+            onRedraw = {
+                onRedrawSceneImage?.invoke(inspectingSceneImageMessage.id)
+                onDismissSceneImageInspect()
+            },
+            onRemove = {
+                onRemoveSceneImage?.invoke(inspectingSceneImageMessage.id)
+                onDismissSceneImageInspect()
+            }
+        )
+    }
+}
+
+@Composable
+internal fun ChatBranchConfirmDialog(
+    targetMessageId: String,
+    onDismiss: () -> Unit,
+    onConfirm: (label: String) -> Unit
+) {
+    var branchLabel by remember(targetMessageId) { mutableStateOf("") }
+    MorCamDialogShell(
+        onDismissRequest = onDismiss,
+        title = "Paralel Evren Dalı Aç",
+        subtitle = "Seçilen mesaja kadar zaman dilimi kopyalanır"
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("branch_confirm_dialog"),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Text(
+                text = "Mevcut sohbetine hiç dokunulmadan bu andan itibaren alternatif bir hikaye dalı oluşturulur. Bu andan sonraki hafıza, duygu ve olaylar yeni dala sızmaz.",
+                fontFamily = LiterarySerifFontFamily,
+                color = MorCamTokens.LavenderLight,
+                fontSize = 13.sp,
+                lineHeight = 19.sp
+            )
+            com.example.ui.components.MorCamGlassTextField(
+                value = branchLabel,
+                onValueChange = { branchLabel = it.take(40) },
+                placeholder = "Dal adı (opsiyonel, örn: Kaleden Kaçış)",
+                singleLine = true,
+                modifier = Modifier.testTag("branch_label_input")
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                MorCamCapsuleButton(
+                    text = "Vazgeç",
+                    onClick = onDismiss,
+                    variant = MorCamButtonVariant.Secondary,
+                    modifier = Modifier.weight(1f)
+                )
+                MorCamCapsuleButton(
+                    text = "Dalı Oluştur ve Geç",
+                    onClick = { onConfirm(branchLabel.trim()) },
+                    variant = MorCamButtonVariant.Primary,
+                    modifier = Modifier
+                        .weight(1.3f)
+                        .testTag("confirm_create_branch_button")
+                )
+            }
+        }
+    }
+}
+
+@Composable
+internal fun ChatMultiBotGuestPickerDialog(
+    hostBotId: String,
+    allUserBots: List<BotEntity>,
+    activeGuestBots: List<BotEntity>,
+    onAddGuest: (String) -> Unit,
+    onRemoveGuest: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val activeIds = remember(activeGuestBots) { activeGuestBots.map { it.id }.toSet() }
+    val candidates = remember(allUserBots, hostBotId, activeIds) {
+        allUserBots.filter {
+            it.id != hostBotId &&
+                it.id !in activeIds &&
+                it.mode != "book" &&
+                it.parentBotId.isBlank()
+        }
+    }
+    MorCamDialogShell(
+        onDismissRequest = onDismiss,
+        title = "Çoklu Bot Sahnesi (${activeGuestBots.size}/2)",
+        subtitle = "Aynı sahneye en fazla 2 konuk karakter davet et"
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("multi_bot_guest_picker_dialog"),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            if (activeGuestBots.isNotEmpty()) {
+                Text(
+                    text = "SAHNEDEKİ KONUKLAR",
+                    color = Color(0xFFD1FAE5),
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = InterFontFamily
+                )
+                activeGuestBots.forEach { guest ->
+                    val name = guest.aiName.ifBlank { guest.universeName }.ifBlank { "Konuk" }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(Color(0x66102E2A))
+                            .border(0.9.dp, Color(0xAA34D399), RoundedCornerShape(14.dp))
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "✦ $name",
+                            color = Color(0xFFECFDF5),
+                            fontSize = 13.sp,
+                            fontFamily = LiterarySerifFontFamily,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.weight(1f)
+                        )
+                        MorCamChipPill(
+                            label = "Çıkar",
+                            selected = false,
+                            onClick = { onRemoveGuest(guest.id) }
+                        )
+                    }
+                }
+                MorCamDivider()
+            }
+
+            Text(
+                text = "DAVET EDİLEBİLİR BOTLAR",
+                color = MorCamTokens.LavenderMuted,
+                fontSize = 10.5.sp,
+                fontWeight = FontWeight.Bold,
+                fontFamily = InterFontFamily
+            )
+
+            if (candidates.isEmpty()) {
+                Text(
+                    text = "Sahneye davet edilecek başka bot bulunamadı.",
+                    color = MorCamTokens.LavenderMuted,
+                    fontSize = 12.sp,
+                    fontFamily = InterFontFamily
+                )
+            } else {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 240.dp),
+                    verticalArrangement = Arrangement.spacedBy(7.dp)
+                ) {
+                    items(candidates, key = { it.id }) { candidate ->
+                        val name = candidate.aiName.ifBlank { candidate.universeName }.ifBlank { "Karakter" }
+                        val canAdd = activeGuestBots.size < com.example.data.managers.MultiBotSceneCoordinator.MAX_GUEST_BOTS
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(Color(0x55200D44))
+                                .border(0.85.dp, Color(0x88D8B4FE), RoundedCornerShape(14.dp))
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = name,
+                                color = MorCamTokens.SilverLavenderBright,
+                                fontSize = 13.sp,
+                                fontFamily = LiterarySerifFontFamily,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            MorCamChipPill(
+                                label = if (canAdd) "+ Ekle" else "Dolu",
+                                selected = canAdd,
+                                onClick = { if (canAdd) onAddGuest(candidate.id) }
+                            )
+                        }
+                    }
+                }
+            }
+
+            MorCamCapsuleButton(
+                text = "Tamam",
+                onClick = onDismiss,
+                variant = MorCamButtonVariant.Secondary,
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
+    }
+}
+
+@Composable
+internal fun ChatSceneImageFullscreenDialog(
+    msg: MessageEntity,
+    onDismiss: () -> Unit,
+    onSetAsBackground: () -> Unit,
+    onRedraw: () -> Unit,
+    onRemove: () -> Unit
+) {
+    val context = LocalContext.current
+    val file = remember(msg.sceneImagePath) { java.io.File(msg.sceneImagePath) }
+    MorCamDialogShell(
+        onDismissRequest = onDismiss,
+        title = "Sahne Görseli",
+        subtitle = "Yerel Micro-WebP Önizleme",
+        icon = Icons.Default.Image
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("scene_image_fullscreen_dialog"),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            if (file.exists()) {
+                AsyncImage(
+                    model = ImageRequest.Builder(context)
+                        .data(file)
+                        .crossfade(true)
+                        .build(),
+                    contentDescription = "Sahne görseli tam ekran",
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 180.dp, max = 260.dp)
+                        .clip(RoundedCornerShape(16.dp))
+                        .border(1.dp, Color(0xAAD8B4FE), RoundedCornerShape(16.dp))
+                )
+            }
+            if (msg.sceneImagePrompt.isNotBlank()) {
+                Text(
+                    text = msg.sceneImagePrompt,
+                    color = MorCamTokens.LavenderMuted,
+                    fontSize = 11.2.sp,
+                    lineHeight = 16.sp,
+                    fontFamily = InterFontFamily,
+                    maxLines = 4,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            MorCamCapsuleButton(
+                text = "Sohbet Arka Planı Yap",
+                onClick = onSetAsBackground,
+                variant = MorCamButtonVariant.Primary,
+                icon = Icons.Default.Wallpaper,
+                modifier = Modifier.fillMaxWidth()
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                MorCamCapsuleButton(
+                    text = "Yeniden Çiz",
+                    onClick = onRedraw,
+                    variant = MorCamButtonVariant.Secondary,
+                    modifier = Modifier.weight(1f)
+                )
+                MorCamCapsuleButton(
+                    text = "Kaldır",
+                    onClick = onRemove,
+                    variant = MorCamButtonVariant.Destructive,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
     }
 }
 

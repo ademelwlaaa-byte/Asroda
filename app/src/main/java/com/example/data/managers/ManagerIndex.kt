@@ -7,10 +7,18 @@ class ManagerIndex(
     db: AppDatabase,
     onLogFallback: (ProviderFallbackLogEntry) -> Unit
 ) {
+    val worldStateManager = WorldStateManager(
+        botDao = db.botDao(),
+        routineDao = db.routineDao(),
+        entityRelationDao = db.entityRelationDao(),
+        entityRegistryDao = db.entityRegistryDao()
+    )
+
     val castMemberManager = CastMemberManager(
         castMemberDao = db.castMemberDao(),
         emotionDao = db.characterEmotionDao(),
-        botDao = db.botDao()
+        botDao = db.botDao(),
+        worldStateManager = worldStateManager
     )
 
     val emotionEngineManager = EmotionEngineManager(
@@ -24,18 +32,12 @@ class ManagerIndex(
         fragmentDao = db.memoryFragmentDao(),
         memoryFactDao = db.memoryFactDao(),
         memoryEventDao = db.memoryEventDao(),
-        memoryCheckpointDao = db.memoryCheckpointDao()
+        memoryCheckpointDao = db.memoryCheckpointDao(),
+        messageDao = db.messageDao()
     )
 
     val providerFallbackManager = ProviderFallbackManager(
         customProviderDao = db.customProviderDao(),
         onLogFallback = onLogFallback
-    )
-
-    val worldStateManager = WorldStateManager(
-        botDao = db.botDao(),
-        routineDao = db.routineDao(),
-        entityRelationDao = db.entityRelationDao(),
-        entityRegistryDao = db.entityRegistryDao()
     )
 }

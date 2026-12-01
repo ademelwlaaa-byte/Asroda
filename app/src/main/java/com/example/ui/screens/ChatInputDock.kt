@@ -65,6 +65,9 @@ import androidx.compose.ui.text.TextStyle
 import com.example.ui.animation.CosmicSparkleBurst
 import com.example.ui.animation.cosmicPopOnTrigger
 import com.example.ui.theme.LiterarySerifFontFamily
+import androidx.compose.foundation.background
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.data.local.BotEntity
 
 /**
  * Modular 1:1 Mor Cam Bottom Input Dock containing:
@@ -100,8 +103,11 @@ internal fun ChatBottomInputDock(
     onToggleAutoTts: (() -> Unit)? = null,
     onOpenDirector: (() -> Unit)? = null,
     onOpenScratchpad: (() -> Unit)? = null,
-    onJumpToStart: (() -> Unit)? = null
+    onJumpToStart: (() -> Unit)? = null,
+    activeGuestBots: List<BotEntity> = emptyList(),
+    onTriggerCrossTalk: (() -> Unit)? = null
 ) {
+    val isMultiBotSceneEnabled by com.example.util.AppFeatureFlags.multiBotScene.collectAsStateWithLifecycle()
     Box(modifier = Modifier.fillMaxWidth()) {
         Column(
             modifier = Modifier
@@ -131,6 +137,65 @@ internal fun ChatBottomInputDock(
                 onOpenScratchpad = onOpenScratchpad,
                 onJumpToStart = onJumpToStart
             )
+
+            if (isMultiBotSceneEnabled && activeGuestBots.isNotEmpty()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 14.dp, vertical = 3.dp),
+                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (onTriggerCrossTalk != null) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(50))
+                                .background(
+                                    Brush.horizontalGradient(
+                                        listOf(Color(0xAA4C1D95), Color(0xAA1E3A8A))
+                                    )
+                                )
+                                .border(BorderStroke(0.95.dp, Color(0xCCFBBF24)), RoundedCornerShape(50))
+                                .clickable(enabled = !isSending) { onTriggerCrossTalk() }
+                                .padding(horizontal = 11.dp, vertical = 5.dp)
+                                .testTag("multi_bot_crosstalk_button")
+                        ) {
+                            Text(
+                                text = "✨ Karakterleri Konuştur",
+                                color = if (isSending) Color(0x88FFFFFF) else Color(0xFFFEF3C7),
+                                fontSize = 11.5.sp,
+                                fontFamily = LiterarySerifFontFamily,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                    activeGuestBots.forEach { guest ->
+                        val guestName = guest.aiName.ifBlank { guest.universeName }.ifBlank { "Konuk" }
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(50))
+                                .background(Color(0x99192638))
+                                .border(BorderStroke(0.9.dp, Color(0xAA34D399)), RoundedCornerShape(50))
+                                .clickable(enabled = !isSending) {
+                                    val mention = "@$guestName "
+                                    val next = if (inputText.isBlank()) mention else "${inputText.trimEnd()} $mention"
+                                    onInputTextChange(next)
+                                }
+                                .padding(horizontal = 10.dp, vertical = 5.dp)
+                                .testTag("guest_mention_chip_${guest.id}")
+                        ) {
+                            Text(
+                                text = "@$guestName",
+                                color = Color(0xFFD1FAE5),
+                                fontSize = 11.2.sp,
+                                fontFamily = LiterarySerifFontFamily,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                }
+            }
 
             ChatQuickCardsGlassPlate(
                 isSending = isSending,

@@ -25,11 +25,11 @@ class DatabaseAndBookModelsOverhaulTest {
 
     @Test
     fun appDatabase_migrationChainIsGaplessAndMatchesCurrentSchemaVersion() {
-        assertEquals(50, AppDatabase.CURRENT_SCHEMA_VERSION)
-        assertEquals(49, AppDatabase.ALL_MIGRATIONS.size)
+        assertEquals(51, AppDatabase.CURRENT_SCHEMA_VERSION)
+        assertEquals(50, AppDatabase.ALL_MIGRATIONS.size)
         assertTrue(AppDatabase.validateMigrationChain())
         assertEquals(1, AppDatabase.ALL_MIGRATIONS.first().startVersion)
-        assertEquals(50, AppDatabase.ALL_MIGRATIONS.last().endVersion)
+        assertEquals(51, AppDatabase.ALL_MIGRATIONS.last().endVersion)
     }
 
     @Test

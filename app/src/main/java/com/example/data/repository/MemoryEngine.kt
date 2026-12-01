@@ -603,10 +603,10 @@ object TurkishLanguageGuard {
 object LivingMemoryPolicy {
     const val MIN_SALIENCE = 7
     const val LANDMARK_SALIENCE = 9
-    const val MIN_MESSAGE_GAP_STANDARD = 6   // 3 full user+AI turns for salience 7..8
-    const val MIN_MESSAGE_GAP_LANDMARK = 4   // 2 full user+AI turns even for climax salience 9..10
-    const val MIN_REALTIME_COOLDOWN_MS = 90_000L
-    const val MAX_NEW_MEMORIES_PER_STORY_DAY = 4
+    const val MIN_MESSAGE_GAP_STANDARD = 4   // 2 full user+AI turns for salience 7..8
+    const val MIN_MESSAGE_GAP_LANDMARK = 2   // 1 full user+AI turn for climax salience 9..10
+    const val MIN_REALTIME_COOLDOWN_MS = 35_000L
+    const val MAX_NEW_MEMORIES_PER_STORY_DAY = 6
 
     data class GateDecision(
         val allowed: Boolean,
@@ -647,7 +647,7 @@ object LivingMemoryPolicy {
         if (!isLandmark && latestEventTimestampMs > 0L && (nowMs - latestEventTimestampMs) < MIN_REALTIME_COOLDOWN_MS) {
             return GateDecision(
                 allowed = false,
-                reason = "Anı yazım hız sınırı aktif (90sn).",
+                reason = "Anı yazım hız sınırı aktif (35sn).",
                 allowEnrichExistingOnly = true
             )
         }
@@ -1050,7 +1050,7 @@ object RelativeTimeCueResolver {
 object MemoryEngine {
 
     const val LOCAL_EMBEDDING_DIMS = 256
-    const val MAX_MEMORY_PROMPT_TOKENS = 750
+    const val MAX_MEMORY_PROMPT_TOKENS = 950
 
     enum class RagRouteMode(val badgeLabel: String) {
         HYBRID_FAST("Hibrit Hızlı"),
@@ -1102,21 +1102,21 @@ object MemoryEngine {
 
     /**
      * Dynamic memory token budget for the main chat prompt based on routing tier and model context window.
-     * - Pure Hybrid (simplest turns): max 260 tokens
-     * - Co-Piloted Hybrid + AI (standard story turns): max 750 tokens
-     * - Co-Piloted Hybrid + AI + miss_queries (deep lore/secret turns): max 1050 tokens
-     * - Automatically caps at 650 tokens for <= 32K context models.
+     * - Pure Hybrid (short/casual turns): max 480 tokens (prevents short-message amnesia)
+     * - Co-Piloted Hybrid + AI (standard story turns): max 950 tokens
+     * - Co-Piloted Hybrid + AI + miss_queries (deep lore/secret turns): max 1300 tokens
+     * - Automatically caps at 750 tokens for <= 32K context models.
      */
     fun computeDynamicMemoryBudget(
         routeMode: RagRouteMode,
         modelContextWindowTokens: Int = 128_000
     ): Int {
         val base = when (routeMode) {
-            RagRouteMode.HYBRID_FAST -> 260
-            RagRouteMode.CO_PILOTED_AI -> 750
-            RagRouteMode.CO_PILOTED_DEEP -> 1050
+            RagRouteMode.HYBRID_FAST -> 480
+            RagRouteMode.CO_PILOTED_AI -> 950
+            RagRouteMode.CO_PILOTED_DEEP -> 1300
         }
-        return if (modelContextWindowTokens <= 32_768) minOf(base, 650) else base
+        return if (modelContextWindowTokens <= 32_768) minOf(base, 750) else base
     }
 
     /**
@@ -1256,10 +1256,45 @@ object MemoryEngine {
     }
 
     /**
-     * Maps synonymous Turkish fact keys/values into canonical mutable state buckets so that
-     * when a state changes (e.g., "Konum" -> "Bulunduğu Yer", "Yara" -> "Fiziksel Durum",
-     * "İlişki" -> "Bağ Durumu"), upsertNeuralVaultFact ALWAYS updates/supersedes the old fact
-     * instead of accumulating stale contradicting entries.
+     * Single-value semantic buckets where a newer value safely supersedes the previous entry
+     * (e.g., location changed from İstanbul to Ankara, age updated, outfit changed).
+     */
+    val SINGLE_VALUE_BUCKETS: Set<String> = setOf(
+        "age",
+        "residence",
+        "location",
+        "marital_status",
+        "outfit_appearance",
+        "current_mood_state"
+    )
+
+    /**
+     * Multi-value / cumulative semantic buckets where multiple facts can coexist simultaneously
+     * (e.g., power: electricity + power: teleportation; multiple allergies, promises, secrets).
+     * NEVER auto-superseded solely by bucket match!
+     */
+    val MULTI_VALUE_BUCKETS: Set<String> = setOf(
+        "power_ability",
+        "mission_plan",
+        "relationship",
+        "health_injury",
+        "profession",
+        "trust_state",
+        "favorite_drink",
+        "favorite_food",
+        "secret",
+        "promise",
+        "allergy_phobia"
+    )
+
+    fun isSingleValueBucket(bucket: String?): Boolean = bucket != null && bucket in SINGLE_VALUE_BUCKETS
+
+    fun isMultiValueBucket(bucket: String?): Boolean = bucket != null && bucket in MULTI_VALUE_BUCKETS
+
+    /**
+     * Maps synonymous Turkish fact keys/values into canonical semantic topic buckets.
+     * Callers MUST consult [isSingleValueBucket] before auto-superseding so multi-value
+     * buckets (powers, secrets, promises, relationships, allergies, etc.) accumulate without loss.
      */
     fun resolveSemanticTopicBucket(key: String, value: String = ""): String? {
         val k = TurkishTextAnalyzer.normalize(key)
@@ -1268,6 +1303,10 @@ object MemoryEngine {
             k.contains("konum") || k.contains("bulunduğu") || k.contains("nerede") || k.contains("yer") || k.contains("mekan") || k.contains("mekân") || k.contains("sahne") -> "location"
             k.contains("ikamet") || k.contains("yaşadığı") || k.contains("memleket") || k.contains("ev adres") || k.contains("şehir") -> "residence"
             k.contains("medeni") || k.contains("evlilik") || k.contains("nişan") -> "marital_status"
+            k.contains("ruh hal") || k.contains("modu") || k.contains("anlık duygu") || k.contains("güncel duygu") -> "current_mood_state"
+            k.contains("sır") || k.contains("gizli") -> "secret"
+            k.contains("söz") || k.contains("yemin") || k.contains("vaat") -> "promise"
+            k.contains("alerji") || k.contains("fobi") || k.contains("korku") -> "allergy_phobia"
             k.contains("ilişki") || k.contains("bağ") || k.contains("durum") && (combined.contains("sevgili") || combined.contains("dost") || combined.contains("düşman") || combined.contains("küs") || combined.contains("barış")) -> "relationship"
             k.contains("sağlık") || k.contains("yara") || k.contains("fiziksel") || k.contains("hastalık") || k.contains("durumu") && (combined.contains("yaralı") || combined.contains("iyileş") || combined.contains("sargı") || combined.contains("hasta")) -> "health_injury"
             k.contains("görev") || k.contains("plan") || k.contains("hedef") || k.contains("operasyon") -> "mission_plan"
@@ -1283,8 +1322,8 @@ object MemoryEngine {
     }
 
     /**
-     * Determines whether a stored fact belongs in the user-visible Neural Vault (CORE / high-priority)
-     * vs. remaining purely in background RAG memory (EPHEMERAL / transient details).
+     * Determines whether a stored fact belongs in the user-visible Neural Vault (L1: CORE / ARC / ★)
+     * vs. remaining purely in background RAG memory (L2: EPHEMERAL / transient details).
      */
     fun isVisibleInNeuralVault(fact: MemoryFactEntity): Boolean {
         if (fact.userCorrected) return true
@@ -1293,16 +1332,17 @@ object MemoryEngine {
     }
 
     /**
-     * Decides whether an automatically extracted memory should go to the separate hidden RAG table
-     * (`memory_fragments`) instead of cluttering the user-visible Neural Vault (`memory_facts`).
-     * Only truly important, lasting CORE/ARC facts (importance >= 7) enter the visible Neural Vault.
+     * Decides whether an automatically extracted memory should go to the hidden L2 RAG table
+     * (`memory_fragments`) instead of the user-visible L1 Neural Vault (`memory_facts`).
+     * - L1 Visible Neural Vault: `isUserExplicit == true` OR `tier == CORE` OR (`tier == ARC && importance >= 6`)
+     * - L2 Hidden Background RAG: `tier == EPHEMERAL` (`importance = 3..5`) or low-importance ARC
+     * - Importance <= 2 is discarded earlier by [isTrivialNoiseFact].
      */
     fun shouldRouteToHiddenRag(tier: MemoryTier, importance: Int, isUserExplicit: Boolean = false): Boolean {
         if (isUserExplicit) return false
-        if (tier == MemoryTier.EPHEMERAL) return true
-        if (tier == MemoryTier.ARC && importance < 7) return true
-        if (importance < 7) return true
-        return false
+        if (tier == MemoryTier.CORE) return false
+        if (tier == MemoryTier.ARC && importance >= 6) return false
+        return true
     }
 
     fun formatEventMicroIndex(event: MemoryEventEntity): String {
@@ -1396,7 +1436,7 @@ object MemoryEngine {
             "nasılsın", "naber", "n'aber", "ne haber", "selam nasılsın", "merhaba nasılsın",
             "selam naber", "merhaba naber", "hey nasılsın", "slm naber",
             "günaydın", "iyi akşamlar", "iyi geceler", "iyi sabahlar",
-            "tamam", "olur", "evet", "hayır", "peki", "ok", "okay",
+            "tamam", "olur", "evet", "hayır", "peki", "ok", "okay", "aynen", "hıhı", "hı hı",
             "eyvallah", "sağol", "teşekkürler", "teşekkür", "tşk",
             "hm", "hmm", "ah", "oh", "aa", "ehe", "e", "ya",
             "dur", "bekle", "anladım", "anla", "yok", "yok mu",
@@ -1476,32 +1516,71 @@ object MemoryEngine {
     }
 
     /**
-     * Heuristic gate for deciding whether a completed user+AI exchange has enough
+     * Smart extraction gate for deciding whether a completed user+AI exchange has enough
      * factual or emotional substance to invoke automatic Neural Vault & Living Memory extraction.
+     * - Skips pure greetings/filler turns ("selam", "tamam", "aynen", "devam et", "hıhı") unless AI reply is rich.
+     * - Runs whenever user message >= 12 chars AND contains any persistent-info signal.
+     * - Runs whenever user message >= 22 chars AND AI reply >= 120 chars.
+     * - Runs on non-OOC turns (>= 12 chars) carrying a new proper noun or number/date.
      */
-    fun shouldExtractMemoriesForTurn(userText: String, aiReply: String): Boolean {
+    fun shouldExtractMemoriesForTurn(
+        userText: String,
+        aiReply: String,
+        isOocMeta: Boolean = false
+    ): Boolean {
         val trimmedUser = userText.trim()
         val trimmedAi = aiReply.trim()
         if (trimmedUser.length < 8 && trimmedAi.length < 100) return false
         if (isTrivialCasualMessage(trimmedUser) && trimmedAi.length < 240) return false
 
         val combined = "$trimmedUser $trimmedAi"
-        val lower = TurkishTextAnalyzer.normalize(combined)
+        val lowerCombined = TurkishTextAnalyzer.normalize(combined)
+        val lowerUser = TurkishTextAnalyzer.normalize(trimmedUser)
         val highSignalKeywords = listOf(
-            "sır", "itiraf", "söz ver", "yemin", "ihanet", "yalan", "affet", "özür",
-            "seviyorum", "aşık", "nefret", "korkuyorum", "travma", "geçmiş", "ailem",
-            "annem", "babam", "kardeş", "adım", "yaşım", "güç", "yetenek", "görev",
-            "plan", "tehlike", "yaralan", "kurtar", "ölüm", "öldür", "sakla", "gizli",
+            // Persistent identity, preference, social & plot signals (v2 spec)
+            "soyad", "lakap", "yaşıyorum", "oturuyorum", "memleket", "doğum", "okul", "üniversite",
+            "takım", "meslek", "çalışıyorum", "seviyorum", "sevmiyorum", "nefret", "kahve", "çay",
+            "yemek", "evli", "nişanlı", "sevgili", "kardeş", "kuzen", "amca", "teyze", "hala",
+            "dayı", "arkadaş", "düşman", "patron", "doktor", "komiser", "bina", "evim", "numara",
+            "sır", "söz", "yemin", "yara", "güç", "yetenek", "plan", "görev", "hedef", "alerji",
+            "fobi", "korku", "hayal",
+            // Emotional / narrative turning-point signals
+            "itiraf", "söz ver", "ihanet", "yalan", "affet", "özür", "aşık", "korkuyorum",
+            "travma", "geçmiş", "ailem", "annem", "babam", "adım", "ismim", "yaşım",
+            "tehlike", "yaralan", "kurtar", "ölüm", "öldür", "sakla", "gizli",
             "güveniyorum", "güvenmiyorum", "öp", "sarıl", "ağla", "gözyaş", "kalbim",
-            "unutma", "hatırla", "karar", "seçim", "anlaşma", "ittifak", "düşman",
-            "dosya", "kanıt", "anahtar", "alerji", "fobi"
+            "unutma", "hatırla", "karar", "seçim", "anlaşma", "ittifak",
+            "dosya", "kanıt", "anahtar", "ceket", "yağmurluk", "giy"
         )
-        if (highSignalKeywords.any { TurkishTextAnalyzer.containsWordPrefix(lower, it, SIGNIFICANCE_PREFIX_EXCEPTIONS) }) {
+        if (trimmedUser.length >= 12 && highSignalKeywords.any {
+                TurkishTextAnalyzer.containsWordPrefix(lowerUser, it, SIGNIFICANCE_PREFIX_EXCEPTIONS) ||
+                    lowerUser.contains(it)
+            }
+        ) {
+            return true
+        }
+        if (highSignalKeywords.any {
+                TurkishTextAnalyzer.containsWordPrefix(lowerCombined, it, SIGNIFICANCE_PREFIX_EXCEPTIONS)
+            }
+        ) {
             return true
         }
 
-        // Substantive RP turn (>= 32 chars from user and >= 180 chars from AI)
-        return trimmedUser.length >= 32 && trimmedAi.length >= 180
+        // Substantive RP/chat turn (>= 22 chars user AND >= 120 chars AI)
+        if (trimmedUser.length >= 22 && trimmedAi.length >= 120) return true
+
+        // Non-OOC turn with a new proper noun or number/date
+        if (!isOocMeta && trimmedUser.length >= 12) {
+            val hasProperNoun = TurkishTextAnalyzer.extractProperNouns(trimmedUser).isNotEmpty() ||
+                trimmedUser.split(Regex("""\s+""")).drop(1).any { token ->
+                    val base = token.substringBefore('\'').trim(',', '.', '!', '?', '"', '“', '”')
+                    base.length >= 3 && base.first().isUpperCase() && base.first().isLetter()
+                }
+            val hasNumberOrDate = Regex("""\b\d{1,4}\b""").containsMatchIn(trimmedUser)
+            if (hasProperNoun || hasNumberOrDate) return true
+        }
+
+        return false
     }
 
     // ── Vector helpers: SINGLE source of truth (MemoryRetrievalManager & EmochiRepository delegate here) ──

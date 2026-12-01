@@ -29,5 +29,11 @@ data class MessageEntity(
     val status: String = "success", // "success", "failed", "pending"
     val provider: String = "",
     val isStarred: Boolean = false,
-    val reaction: String = ""
+    val reaction: String = "",
+    val activeVersionIndex: Int = 0,
+    val versionCount: Int = 1,
+    val speakerBotId: String = "",
+    val speakerName: String = "",
+    val sceneImagePath: String = "",
+    val sceneImagePrompt: String = ""
 )

@@ -49,7 +49,14 @@ data class BotEntity(
     val sceneTime: String = "",
     val hasExplicitStoryDate: Boolean = false,
     val updatedAt: Long = System.currentTimeMillis(),
-    val proactiveEnabled: Boolean = false
+    val proactiveEnabled: Boolean = false,
+    val parentBotId: String = "",
+    val rootBotId: String = "",
+    val branchedFromMessageId: String = "",
+    val branchPointPreview: String = "",
+    val branchLabel: String = "",
+    val branchCreatedAt: Long = 0L,
+    val activeGuestBotIdsJson: String = "[]"
 )
 
 

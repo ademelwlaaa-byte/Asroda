@@ -21,18 +21,30 @@ data class MicroAiCastMemberDto(
     @Json(name = "in_scene") val inScene: Boolean = true
 )
 
+data class MicroAiCastUpdateDto(
+    @Json(name = "existing_name") val existingName: String = "",
+    @Json(name = "full_name") val fullName: String = "",
+    @Json(name = "aliases") val aliases: List<String> = emptyList(),
+    @Json(name = "role") val role: String = "",
+    @Json(name = "relation") val relation: String = "",
+    @Json(name = "age") val age: Int? = null,
+    @Json(name = "note") val note: String = ""
+)
+
 /**
  * R8-safe wrapper DTO for Micro-AI Cast Extraction JSON response.
  */
 data class MicroAiCastResponse(
     @Json(name = "cast") val cast: List<MicroAiCastMemberDto> = emptyList(),
+    @Json(name = "cast_updates") val castUpdates: List<MicroAiCastUpdateDto> = emptyList(),
     @Json(name = "rejected") val rejected: List<String> = emptyList()
 )
 
 data class CastExtractionResult(
     val members: List<MicroAiCastMemberDto>,
     val rejected: Set<String> = emptySet(),
-    val usedMicroAi: Boolean = false
+    val usedMicroAi: Boolean = false,
+    val castUpdates: List<MicroAiCastUpdateDto> = emptyList()
 )
 
 /**
@@ -674,6 +686,13 @@ object CastDetectorEngine {
         """${WB_L}([\p{L}]{2,25})['‘’`](${TURKISH_INFLECTION_SUFFIXES.joinToString("|") { Regex.escape(it) }})$WB_R"""
     )
     private val MID_SENTENCE_CAP_REGEX = Regex("""(?<=[\s,;:–—"'«“*])($NAME_PATTERN)$WB_R""")
+    // Run BEFORE STRIP_DQ_REGEX so quoted dialogue like `"Ben Ali Yılmaz"` or `"Ali'nin soyadı Yılmaz"` is captured!
+    private val SELF_INTRO_FULL_NAME_REGEX = Regex(
+        """${WB_L}(?i:ben|adım|adim|ismim|benim\s+adım|benim\s+adim|benim\s+ismim)\s+($NAME_PATTERN)\s+($NAME_PATTERN)$WB_R"""
+    )
+    private val SURNAME_DECLARE_REGEX = Regex(
+        """${WB_L}($NAME_PATTERN)(?:['‘’`](?:n?[ıiuü]n))?\s+(?i:soyad[ıi]|soyismi)\s+($NAME_PATTERN)$WB_R"""
+    )
 
     /**
      * Detects character name candidates from combined text with signal strength classification.
@@ -703,6 +722,26 @@ object CastDetectorEngine {
             val existing = candidates[lower]
             if (existing == null || (existing.signalStrength == SignalStrength.WEAK && strength == SignalStrength.STRONG)) {
                 candidates[lower] = CandidateHit(rawName, canonical, normalizedRole, strength, cue)
+            }
+        }
+
+        // 00. Diyalog içi kendini tanıtma & soyad kalıpları (STRIP_DQ_REGEX uygulanmadan ÖNCE ham metinde çalışır!)
+        SELF_INTRO_FULL_NAME_REGEX.findAll(combinedText).forEach { m ->
+            val first = stemTurkishProperName(m.groupValues[1])
+            val second = stemTurkishProperName(m.groupValues[2])
+            val fLower = trKey(first)
+            val sLower = trKey(second)
+            if (first.length >= 2 && second.length >= 2 && fLower !in blacklist && sLower !in blacklist) {
+                addCandidate("$first $second", "Yan Karakter", SignalStrength.STRONG, m.value.take(120))
+            }
+        }
+        SURNAME_DECLARE_REGEX.findAll(combinedText).forEach { m ->
+            val first = stemTurkishProperName(m.groupValues[1])
+            val second = stemTurkishProperName(m.groupValues[2])
+            val fLower = trKey(first)
+            val sLower = trKey(second)
+            if (first.length >= 2 && second.length >= 2 && fLower !in blacklist && sLower !in blacklist) {
+                addCandidate("$first $second", "Yan Karakter", SignalStrength.STRONG, m.value.take(120))
             }
         }
 
@@ -833,10 +872,30 @@ object CastDetectorEngine {
             }
         }
 
-        // 1. Check for role/kinship/literary intro cues
+        // 1. Check for role/kinship/literary intro or surname cues
         val lowerText = clean.lowercase(TR_LOCALE)
+        if (lowerText.contains("soyad") || lowerText.contains("soyisim") || lowerText.contains("soyismi")) {
+            return true
+        }
         val hasRoleCue = KINSHIP_CUE_REGEXES.any { it.containsMatchIn(lowerText) }
         if (hasRoleCue) return true
+
+        // 1b. Check if any known single-word cast name now appears adjacent to a new capitalized surname ("Ali Yılmaz")
+        val singleWordKnown = knownNames
+            .map { normalizeTurkishEntityName(it) }
+            .filter { it.length >= 2 && !it.contains(' ') }
+        if (singleWordKnown.isNotEmpty()) {
+            for (kn in singleWordKnown) {
+                val surnameRegex = Regex("""${WB_L}${Regex.escape(kn)}\s+($NAME_PATTERN)$WB_R""")
+                val match = surnameRegex.find(clean)
+                if (match != null) {
+                    val nextWordLower = trKey(stemTurkishProperName(match.groupValues[1]))
+                    if (nextWordLower.length >= 2 && nextWordLower !in blacklist && HONORIFICS.none { trKey(it) == nextWordLower }) {
+                        return true
+                    }
+                }
+            }
+        }
 
         // 2. Check for any mid-sentence capitalized proper noun not already known/blacklisted
         val hasNewProperNoun = MID_SENTENCE_CAP_REGEX.findAll(clean).any { m ->
@@ -924,8 +983,9 @@ Kurallar:
 4. Türkçe çekim eklerini soyup kanonik ad yaz ("Leyla'nın" -> "Leyla").
 5. "role" ve "relation" alanları KESİNLİKLE %100 DOĞAL TÜRKÇE olmalıdır ("Friend", "Enemy", "Doctor" gibi İngilizce etiketler YASAKTIR!).
 6. Şu anda fiziksel olarak sahnede aktif olanlar için "in_scene": true, sadece geçmişten anılanlar için false yaz.
+7. MEVCUT KAYITLI KADRO'daki tek kelimeli bir karakterin soyadı, yeni lakabı, mesleği/rolü, yaşı veya ilişkisi ortaya çıktıysa "cast_updates" dizisine yaz.
 JSON ŞEMASI:
-{"cast":[{"name":"Kadir","is_person":true,"aliases":["yaşlı saatçi"],"role":"saat ustası","relation":"mahalle tanıdığı","age":62,"in_scene":true}],"rejected":["Galata","zorba çocuk"]}
+{"cast":[{"name":"Kadir","is_person":true,"aliases":["yaşlı saatçi"],"role":"saat ustası","relation":"mahalle tanıdığı","age":62,"in_scene":true}],"cast_updates":[{"existing_name":"Ali","full_name":"Ali Yılmaz","aliases":["Komiser Ali"],"role":"Komiser","relation":"eski dost","age":34,"note":"..."}],"rejected":["Galata","zorba çocuk"]}
         """.trimIndent()
 
         val suspiciousCandidates = localHits.map { it.canonicalName }.distinct().take(8)
@@ -979,9 +1039,10 @@ JSON ŞEMASI:
     }
 
     fun parseMicroAiCastFromJsonObject(obj: JSONObject): MicroAiCastResponse? {
-        val castArr = obj.optJSONArray("cast")
+        val castArr = obj.optJSONArray("cast") ?: obj.optJSONArray("cast_new")
+        val updatesArr = obj.optJSONArray("cast_updates")
         val rejArr = obj.optJSONArray("rejected")
-        if (castArr == null && rejArr == null) return null
+        if (castArr == null && updatesArr == null && rejArr == null) return null
 
         val members = mutableListOf<MicroAiCastMemberDto>()
         if (castArr != null) {
@@ -1018,14 +1079,49 @@ JSON ŞEMASI:
             }
         }
 
+        val updates = mutableListOf<MicroAiCastUpdateDto>()
+        if (updatesArr != null) {
+            for (i in 0 until minOf(updatesArr.length(), 8)) {
+                val item = updatesArr.optJSONObject(i) ?: continue
+                val existingName = safeOptString(item, "existing_name")
+                val fullName = safeOptString(item, "full_name")
+                if (existingName.isBlank() && fullName.isBlank()) continue
+                val aliases = mutableListOf<String>()
+                val aliasArr = item.optJSONArray("aliases")
+                if (aliasArr != null) {
+                    for (a in 0 until minOf(aliasArr.length(), 6)) {
+                        val al = safeOptArrayString(aliasArr, a)
+                        if (al.length >= 2) aliases.add(al)
+                    }
+                }
+                val role = safeOptString(item, "role")
+                val relation = safeOptString(item, "relation")
+                val age = if (item.has("age") && !item.isNull("age")) {
+                    item.optInt("age", -1).takeIf { it in 1..150 }
+                } else null
+                val note = safeOptString(item, "note")
+                updates.add(
+                    MicroAiCastUpdateDto(
+                        existingName = existingName.ifBlank { fullName },
+                        fullName = fullName.ifBlank { existingName },
+                        aliases = aliases,
+                        role = role,
+                        relation = relation,
+                        age = age,
+                        note = note
+                    )
+                )
+            }
+        }
+
         val rejected = mutableListOf<String>()
         if (rejArr != null) {
-            for (i in 0 until minOf(rejArr.length(), 12)) {
+            for (i in 0 until minOf(rejArr.length(), 16)) {
                 val r = safeOptArrayString(rejArr, i)
                 if (r.isNotBlank()) rejected.add(r)
             }
         }
-        return MicroAiCastResponse(cast = members, rejected = rejected)
+        return MicroAiCastResponse(cast = members, castUpdates = updates, rejected = rejected)
     }
 
     fun sanitizeMicroAiCastResponse(
@@ -1123,10 +1219,32 @@ JSON ŞEMASI:
             }
         }
 
+        val sanitizedUpdates = response.castUpdates.mapNotNull { upd ->
+            val normExisting = normalizeTurkishEntityName(upd.existingName)
+            val normFull = normalizeTurkishEntityName(upd.fullName).ifBlank { normExisting }
+            val fullKey = trKey(normFull)
+            if (normFull.length < 2 || fullKey in excludedMain) return@mapNotNull null
+            if (blacklistedDbNames.any { isLikelyAlias(normFull, it) || (normExisting.isNotBlank() && isLikelyAlias(normExisting, it)) }) {
+                return@mapNotNull null
+            }
+            val cleanedAliases = upd.aliases
+                .map { it.trim() }
+                .filter { it.length >= 2 && !it.equals("null", ignoreCase = true) && trKey(it) != fullKey }
+                .distinctBy { trKey(it) }
+            upd.copy(
+                existingName = normExisting.ifBlank { normFull },
+                fullName = normFull,
+                aliases = cleanedAliases,
+                role = if (upd.role.isNotBlank()) normalizeTurkishCastRole(upd.role) else "",
+                relation = if (upd.relation.isNotBlank()) normalizeTurkishCastRelation(upd.relation) else ""
+            )
+        }
+
         return CastExtractionResult(
             members = deduped.values.toList(),
             rejected = rejectedNormalized,
-            usedMicroAi = true
+            usedMicroAi = true,
+            castUpdates = sanitizedUpdates
         )
     }
 

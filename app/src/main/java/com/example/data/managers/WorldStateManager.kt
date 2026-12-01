@@ -544,28 +544,92 @@ class WorldStateManager(
         saved
     }
 
+    /**
+     * Atomically renames all Knowledge Graph edges referencing [oldName] to [newName]
+     * without leaving duplicate edges or self-loops. Used when a cast member is promoted
+     * from single-word name ("Ali") to full name ("Ali Yılmaz").
+     */
+    suspend fun renameEntityInGraph(
+        botId: String,
+        oldName: String,
+        newName: String
+    ): Int = withContext(Dispatchers.IO) {
+        val cleanOld = oldName.trim()
+        val cleanNew = newName.trim()
+        val oldNorm = normalizeGraphEntity(cleanOld)
+        val newNorm = normalizeGraphEntity(cleanNew)
+        if (oldNorm.isBlank() || newNorm.isBlank() || oldNorm == newNorm) return@withContext 0
+
+        val allRelations = entityRelationDao.getRelationsForBot(botId)
+        if (allRelations.isEmpty()) return@withContext 0
+
+        val existingKeys = HashSet<String>()
+        allRelations.forEach { rel ->
+            val srcNorm = normalizeGraphEntity(rel.sourceEntityName)
+            val tgtNorm = normalizeGraphEntity(rel.targetEntityName)
+            if (srcNorm != oldNorm && tgtNorm != oldNorm) {
+                existingKeys.add("$srcNorm|${normalizeRelationStep(rel.relationType)}|$tgtNorm")
+            }
+        }
+
+        var updatedCount = 0
+        for (rel in allRelations) {
+            val srcNorm = normalizeGraphEntity(rel.sourceEntityName)
+            val tgtNorm = normalizeGraphEntity(rel.targetEntityName)
+            if (srcNorm != oldNorm && tgtNorm != oldNorm) continue
+
+            val newSrc = if (srcNorm == oldNorm) cleanNew else rel.sourceEntityName
+            val newTgt = if (tgtNorm == oldNorm) cleanNew else rel.targetEntityName
+            val newSrcNorm = normalizeGraphEntity(newSrc)
+            val newTgtNorm = normalizeGraphEntity(newTgt)
+            val relKey = "$newSrcNorm|${normalizeRelationStep(rel.relationType)}|$newTgtNorm"
+
+            if (newSrcNorm == newTgtNorm || !existingKeys.add(relKey)) {
+                entityRelationDao.deleteRelation(rel.id)
+            } else {
+                entityRelationDao.updateRelation(
+                    rel.copy(
+                        sourceEntityName = newSrc,
+                        targetEntityName = newTgt
+                    )
+                )
+            }
+            updatedCount++
+        }
+        updatedCount
+    }
+
     suspend fun traverseRelationGraph(
         botId: String,
         startEntity: String,
         relationSteps: List<String>,
-        maxDepth: Int = MAX_GRAPH_DEPTH
+        maxDepth: Int = MAX_GRAPH_DEPTH,
+        castMembers: List<CastMemberEntity> = emptyList()
     ): GraphTraversalResult? = withContext(Dispatchers.IO) {
         val boundedSteps = relationSteps.take(maxDepth.coerceIn(1, MAX_GRAPH_DEPTH))
         if (startEntity.isBlank() || boundedSteps.isEmpty()) return@withContext null
         val allRelations = entityRelationDao.getRelationsForBot(botId)
         if (allRelations.isEmpty()) return@withContext null
 
-        val normStart = normalizeGraphEntity(startEntity)
+        val resolvedStart = resolveAliasToCanonicalEntity(startEntity, castMembers)
+        val normStart = normalizeGraphEntity(resolvedStart)
+        val rawNormStart = normalizeGraphEntity(startEntity)
         if (normStart.isBlank()) return@withContext null
 
-        // Resolve canonical casing from stored relations if available (checking both source & target for symmetric edges)
+        // Resolve canonical casing from stored relations (checking resolved canonical alias first, then raw name)
         var current = allRelations.firstOrNull {
             normalizeGraphEntity(it.sourceEntityName) == normStart
         }?.sourceEntityName
             ?: allRelations.firstOrNull {
                 normalizeGraphEntity(it.targetEntityName) == normStart
             }?.targetEntityName
-            ?: startEntity.trim()
+            ?: allRelations.firstOrNull {
+                normalizeGraphEntity(it.sourceEntityName) == rawNormStart
+            }?.sourceEntityName
+            ?: allRelations.firstOrNull {
+                normalizeGraphEntity(it.targetEntityName) == rawNormStart
+            }?.targetEntityName
+            ?: resolvedStart.trim()
 
         val visited = mutableListOf(current)
         val visitedLower = mutableSetOf(normalizeGraphEntity(current))
@@ -770,7 +834,12 @@ class WorldStateManager(
                     }
                 }
                 if (steps.isNotEmpty()) {
-                    val direct = traverseRelationGraph(botId, startEntity, steps.take(MAX_GRAPH_DEPTH))
+                    val direct = traverseRelationGraph(
+                        botId = botId,
+                        startEntity = startEntity,
+                        relationSteps = steps.take(MAX_GRAPH_DEPTH),
+                        castMembers = castMembers
+                    )
                     if (direct != null) return@withContext direct
                 }
             }

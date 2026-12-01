@@ -23,7 +23,8 @@ import java.util.TimeZone
 class CastMemberManager(
     private val castMemberDao: CastMemberDao,
     private val emotionDao: CharacterEmotionDao,
-    private val botDao: BotDao
+    private val botDao: BotDao,
+    private val worldStateManager: WorldStateManager? = null
 ) {
     companion object {
         private val TURKISH_LOCALE: Locale = Locale.forLanguageTag("tr-TR")
@@ -341,12 +342,13 @@ class CastMemberManager(
                 newCount >= 3 -> maxOf(existing.importanceScore, 80)
                 else -> maxOf(existing.importanceScore, 60)
             }.coerceIn(0, 100)
-            // Canonical full-name promotion: if an auto-added card was "Natasha" and now "Natasha Romanoff"
-            // appears as a strict superset alias, promote the canonical name & keep "Natasha" as alias!
+            // Canonical full-name promotion (works for BOTH auto-added and manual cards):
+            // if a card was "Ali" and now "Ali Yılmaz" appears as a strict superset, promote
+            // canonical name across cast_members + character_emotions + entity_relations while
+            // preserving "Ali" in aliases!
             val existingTokens = existing.name.trim().split(WHITESPACE_SPLIT_REGEX).filter { it.isNotBlank() }
             val newTokens = cleanName.trim().split(WHITESPACE_SPLIT_REGEX).filter { it.isNotBlank() }
-            val shouldPromoteFullName = existing.isAutoAdded &&
-                newTokens.size in 2..3 &&
+            val shouldPromoteFullName = newTokens.size in 2..3 &&
                 newTokens.size > existingTokens.size &&
                 CastDetectorEngine.isLikelyAlias(existing.name, cleanName) &&
                 allExisting.none { it.id != existing.id && turkishNameKey(it.name) == cleanKey }
@@ -389,13 +391,16 @@ class CastMemberManager(
                     personalityJson = ensuredPersonality
                 )
             )
-            // Keep CharacterEmotionEntity synchronized if canonical name was promoted
+            // Keep CharacterEmotionEntity & Knowledge Graph synchronized if canonical name was promoted
             if (shouldPromoteFullName && finalCanonicalName != existing.name) {
                 val oldEmo = emotionDao.getEmotionForCharacter(botId, existing.name)
-                if (oldEmo != null && emotionDao.getEmotionForCharacter(botId, finalCanonicalName) == null) {
-                    emotionDao.insertOrUpdate(oldEmo.copy(id = 0L, characterName = finalCanonicalName))
+                if (oldEmo != null) {
+                    if (emotionDao.getEmotionForCharacter(botId, finalCanonicalName) == null) {
+                        emotionDao.insertOrUpdate(oldEmo.copy(id = 0L, characterName = finalCanonicalName))
+                    }
                     emotionDao.deleteByCharacterName(botId, existing.name)
                 }
+                worldStateManager?.renameEntityInGraph(botId, existing.name, finalCanonicalName)
             }
         } else {
             return@withContext
@@ -419,6 +424,140 @@ class CastMemberManager(
     }
 
     /**
+     * Atomic 3-table canonical full-name & detail promotion (Section 5.4):
+     * 1. Updates `cast_members` (promotes single-word name like "Ali" -> "Ali Yılmaz" for BOTH
+     *    auto-added and manual cards, preserves old name in `aliases`, enriches blank role/age/description).
+     * 2. Migrates `character_emotions` to the promoted full name without creating duplicates.
+     * 3. Renames all `entity_relations` edges via `WorldStateManager.renameEntityInGraph` and
+     *    optionally records a newly revealed `relation` edge in the graph.
+     */
+    suspend fun promoteCanonicalNameAcrossTables(
+        botId: String,
+        existingName: String,
+        newFullName: String,
+        aliases: List<String> = emptyList(),
+        role: String = "",
+        relation: String = "",
+        age: Int? = null,
+        note: String = "",
+        worldStateManagerOverride: WorldStateManager? = null,
+        messageIndex: Int = 0
+    ): Boolean = withContext(Dispatchers.IO) {
+        val cleanExisting = CastDetectorEngine.normalizeTurkishEntityName(existingName)
+        val cleanNew = CastDetectorEngine.normalizeTurkishEntityName(newFullName).ifBlank { cleanExisting }
+        if (cleanExisting.length < 2 && cleanNew.length < 2) return@withContext false
+
+        val allExisting = castMemberDao.getCastMembersForBot(botId)
+        val existing = allExisting.firstOrNull { member ->
+            !member.isBlacklisted && (
+                turkishNameKey(member.name) == turkishNameKey(cleanExisting) ||
+                    CastDetectorEngine.matchesMemberOrAlias(cleanExisting, aliases, member) ||
+                    (cleanNew.isNotBlank() && CastDetectorEngine.matchesMemberOrAlias(cleanNew, aliases, member))
+                )
+        } ?: return@withContext false
+
+        val oldCanonical = existing.name
+        val oldTokens = oldCanonical.trim().split(WHITESPACE_SPLIT_REGEX).filter { it.isNotBlank() }
+        val newTokens = cleanNew.trim().split(WHITESPACE_SPLIT_REGEX).filter { it.isNotBlank() }
+        val targetKey = turkishNameKey(cleanNew)
+        val canPromoteName = cleanNew.isNotBlank() &&
+            turkishNameKey(oldCanonical) != targetKey &&
+            newTokens.size in 2..3 &&
+            newTokens.size > oldTokens.size &&
+            CastDetectorEngine.isLikelyAlias(oldCanonical, cleanNew) &&
+            allExisting.none { it.id != existing.id && turkishNameKey(it.name) == targetKey }
+
+        val finalCanonical = if (canPromoteName) cleanNew else oldCanonical
+        val combinedAliases = buildList {
+            addAll(aliases)
+            if (canPromoteName) add(oldCanonical)
+            if (cleanExisting.isNotBlank() && turkishNameKey(cleanExisting) != turkishNameKey(finalCanonical)) {
+                add(cleanExisting)
+            }
+        }
+        val mergedMultiRole = CastDetectorEngine.mergeStoredAliases(
+            existingMultiRoleJson = existing.multiRoleJson,
+            newAliases = combinedAliases,
+            canonicalName = finalCanonical
+        )
+
+        val currentRoleClean = CastDetectorEngine.normalizeTurkishCastRole(existing.role)
+        val incomingRoleClean = if (role.isNotBlank()) CastDetectorEngine.normalizeTurkishCastRole(role) else ""
+        val finalRole = when {
+            (currentRoleClean.isBlank() || currentRoleClean == "Yan Karakter") && incomingRoleClean.isNotBlank() -> incomingRoleClean
+            else -> currentRoleClean.ifBlank { "Yan Karakter" }
+        }
+        val normalizedRel = com.example.data.repository.TurkishLanguageGuard.normalizeTurkishRelation(relation)
+        val finalSecondary = if (existing.secondaryRole.isBlank() && normalizedRel.isNotBlank()) {
+            normalizedRel.take(40)
+        } else {
+            existing.secondaryRole
+        }
+        val finalAge = if (age != null && age in 1..150 && (existing.currentAge == 20 || existing.currentAge <= 0)) {
+            age
+        } else {
+            existing.currentAge
+        }
+        val finalInitialAge = if (existing.initialAge == 20 && finalAge != 20) finalAge else existing.initialAge
+        val cleanNote = note.trim()
+        val finalDesc = when {
+            existing.description.isBlank() && cleanNote.isNotBlank() -> cleanNote.take(260)
+            cleanNote.isNotBlank() && !existing.description.contains(cleanNote, ignoreCase = true) && existing.description.length < 180 ->
+                "${existing.description.trim()} ${cleanNote}".take(260)
+            else -> existing.description
+        }
+
+        // 1) Update cast_members
+        castMemberDao.updateCastMember(
+            existing.copy(
+                name = finalCanonical,
+                role = finalRole,
+                secondaryRole = finalSecondary,
+                description = finalDesc,
+                currentAge = finalAge,
+                initialAge = finalInitialAge,
+                multiRoleJson = mergedMultiRole
+            )
+        )
+
+        // 2) Migrate character_emotions cleanly (zero duplicates)
+        if (canPromoteName && finalCanonical != oldCanonical) {
+            val oldEmo = emotionDao.getEmotionForCharacter(botId, oldCanonical)
+            if (oldEmo != null) {
+                if (emotionDao.getEmotionForCharacter(botId, finalCanonical) == null) {
+                    emotionDao.insertOrUpdate(oldEmo.copy(id = 0L, characterName = finalCanonical))
+                }
+                emotionDao.deleteByCharacterName(botId, oldCanonical)
+            }
+        }
+
+        // 3) Rename edges in entity_relations & optionally insert newly discovered relation
+        val ws = worldStateManagerOverride ?: worldStateManager
+        if (ws != null) {
+            if (canPromoteName && finalCanonical != oldCanonical) {
+                ws.renameEntityInGraph(botId, oldCanonical, finalCanonical)
+            }
+            if (normalizedRel.isNotBlank()) {
+                val targetBot = botDao.getBotById(botId)
+                val anchorName = targetBot?.userCharName?.trim()?.takeIf { it.isNotBlank() }
+                    ?: targetBot?.aiName?.trim()?.takeIf { it.isNotBlank() }
+                if (!anchorName.isNullOrBlank() && turkishNameKey(anchorName) != turkishNameKey(finalCanonical)) {
+                    ws.upsertEntityRelation(
+                        botId = botId,
+                        sourceName = anchorName,
+                        relationType = normalizedRel,
+                        targetName = finalCanonical,
+                        confidence = "certain",
+                        currentMessageIndex = messageIndex
+                    )
+                }
+            }
+        }
+
+        true
+    }
+
+    /**
      * Applies validated Micro-AI (ExecutionMode.UTILITY) cast extraction results to Room.
      * Strictly enforces blacklist lock (even across aliases) and deduplicates/enriches existing entries.
      * Returns the set of active in-scene canonical character names extracted in this turn.
@@ -432,6 +571,21 @@ class CastMemberManager(
     ): Set<String> = withContext(Dispatchers.IO) {
         val targetBot = bot ?: botDao.getBotById(botId)
         val activeInScene = mutableSetOf<String>()
+        for (update in result.castUpdates) {
+            promoteCanonicalNameAcrossTables(
+                botId = botId,
+                existingName = update.existingName,
+                newFullName = update.fullName,
+                aliases = update.aliases,
+                role = update.role,
+                relation = update.relation,
+                age = update.age,
+                note = update.note,
+                messageIndex = currentMessageIndex ?: 0
+            )
+            val promotedName = CastDetectorEngine.normalizeTurkishEntityName(update.fullName.ifBlank { update.existingName })
+            if (promotedName.length >= 2) activeInScene.add(promotedName)
+        }
         for (member in result.members) {
             if (!member.isPerson) continue
             val canonical = CastDetectorEngine.normalizeTurkishEntityName(member.name)
@@ -491,9 +645,12 @@ class CastMemberManager(
             )
         }
 
-        // 2) Full CastDetectorEngine Layer 1 scan (titles, kinship, full names, honorifics, intros, speech, actions)
+        // 2) Full CastDetectorEngine Layer 1 scan over BOTH userQuery AND aiReplyText
+        val combinedScanText = listOf(userQuery.trim(), aiReplyText.trim())
+            .filter { it.isNotBlank() }
+            .joinToString("\n")
         val detectedHits = CastDetectorEngine.detectCandidates(
-            combinedText = aiReplyText,
+            combinedText = combinedScanText,
             blacklist = mergedBlacklist
         )
         for (hit in detectedHits) {

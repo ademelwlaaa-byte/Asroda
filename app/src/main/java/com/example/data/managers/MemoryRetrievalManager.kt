@@ -13,6 +13,7 @@ import com.example.data.local.MemoryFactDao
 import com.example.data.local.MemoryFactEntity
 import com.example.data.local.MemoryFragmentDao
 import com.example.data.local.MemoryFragmentEntity
+import com.example.data.local.MessageDao
 import com.example.data.local.MessageEntity
 import com.example.data.repository.LivingMemoryCodec
 import com.example.data.repository.MemoryEngine
@@ -49,7 +50,18 @@ data class RagRetrievalBundle(
     val topHybridConfidence: Float = 0f,
     val hybridConfidenceGap: Float = 0f,
     val temporalTargetMatched: Boolean = false,
-    val graphResolutionNote: String? = null
+    val graphResolutionNote: String? = null,
+    val deepRecallItems: List<String> = emptyList(),
+    val sagaSummaries: List<MemoryCheckpointEntity> = emptyList(),
+    val reWarmedFactIds: List<Long> = emptyList()
+)
+
+data class DeepRecallResult(
+    val items: List<String> = emptyList(),
+    val reWarmedFactIds: List<Long> = emptyList(),
+    val matchedFromColdFacts: Int = 0,
+    val matchedFromCheckpoints: Int = 0,
+    val matchedFromHistoricalMessages: Int = 0
 )
 
 data class IndexedFact(
@@ -145,12 +157,86 @@ class MemoryRetrievalManager(
     private val fragmentDao: MemoryFragmentDao,
     private val memoryFactDao: MemoryFactDao,
     private val memoryEventDao: MemoryEventDao,
-    private val memoryCheckpointDao: MemoryCheckpointDao
+    private val memoryCheckpointDao: MemoryCheckpointDao,
+    private val messageDao: MessageDao? = null
 ) {
     companion object {
         private const val MAX_TRACKED_BOT_ROUTE_MODES = 64
-        internal const val NEAR_DUPLICATE_JACCARD_THRESHOLD = 0.82f
+        internal const val NEAR_DUPLICATE_JACCARD_THRESHOLD = 0.75f
+        const val MMR_OVERLAP_THRESHOLD = 0.75f
+        const val DEEP_RECALL_WEAK_SCORE_THRESHOLD = 0.42f
         private val JSON_FENCE_REGEX = Regex("""```json\s*""", RegexOption.IGNORE_CASE)
+
+        private val DEEP_RECALL_PAST_CUES = listOf(
+            "hatırlıyor musun", "hatirliyor musun", "hatırlıyor", "hatirliyor",
+            "ilk gün", "ilk gun", "eskiden", "geçen hafta", "gecen hafta",
+            "verdiğim söz", "verdigim soz", "verdigimiz soz", "verdiğimiz söz",
+            "önceki", "onceki", "nerede kalmıştık", "nerede kalmistik",
+            "kimdi", "neydi", "en başta", "en basta", "uzun zaman önce"
+        )
+
+        /**
+         * v2 Balanced Multi-Signal Scoring Formula:
+         * `Score = 0.40 * BM25/TurkishStem + 0.25 * Semantic + 0.15 * Entity/Alias + 0.10 * Importance + 0.10 * Recency`
+         */
+        fun computeMultiSignalScore(
+            bm25Norm: Float,
+            semanticScore: Float,
+            entityAliasScore: Float,
+            importanceNorm: Float,
+            recencyNorm: Float
+        ): Float {
+            return (0.40f * bm25Norm.coerceIn(0f, 1f)) +
+                (0.25f * semanticScore.coerceIn(0f, 1f)) +
+                (0.15f * entityAliasScore.coerceIn(0f, 1f)) +
+                (0.10f * importanceNorm.coerceIn(0f, 1f)) +
+                (0.10f * recencyNorm.coerceIn(0f, 1f))
+        }
+
+        fun hasPastReferenceCue(queryText: String): Boolean {
+            if (queryText.isBlank()) return false
+            val norm = TurkishTextAnalyzer.normalize(queryText)
+            return DEEP_RECALL_PAST_CUES.any { norm.contains(it) }
+        }
+
+        /**
+         * MMR (Maximal Marginal Relevance) Diversity Filter:
+         * Eliminates redundant candidate copies whose Turkish stem/word overlap with an already
+         * selected item is >= [threshold] (default 0.75f), ensuring every prompt token carries novel info.
+         */
+        fun <T> applyMmrDiversityFilter(
+            candidates: List<T>,
+            threshold: Float = MMR_OVERLAP_THRESHOLD,
+            isProtected: (T) -> Boolean = { false },
+            textSelector: (T) -> String
+        ): List<T> {
+            if (candidates.size <= 1) return candidates
+            val kept = ArrayList<T>(candidates.size)
+            val keptMeta = ArrayList<Pair<String, Set<String>>>(candidates.size)
+            for (cand in candidates) {
+                val raw = textSelector(cand)
+                val norm = TurkishTextAnalyzer.normalize(raw)
+                val stems = TurkishTextAnalyzer.extractStems(raw).toSet()
+                val protected = isProtected(cand)
+                val isRedundant = keptMeta.any { (prevNorm, prevStems) ->
+                    if (prevNorm == norm) return@any true
+                    if (protected) return@any false
+                    if (stems.size >= 2 && prevStems.size >= 2) {
+                        val jaccard = jaccardStemSimilarity(stems, prevStems)
+                        val minSize = minOf(stems.size, prevStems.size).coerceAtLeast(1)
+                        val overlapCoeff = stems.count { it in prevStems }.toFloat() / minSize.toFloat()
+                        jaccard >= threshold || (stems.size >= 3 && prevStems.size >= 3 && overlapCoeff >= threshold)
+                    } else {
+                        false
+                    }
+                }
+                if (!isRedundant) {
+                    kept.add(cand)
+                    keptMeta.add(Pair(norm, stems))
+                }
+            }
+            return kept
+        }
 
         /**
          * NaN-, Infinity-, zero-norm-, and dimension-mismatch-safe cosine similarity in [-1f, 1f].
@@ -191,12 +277,12 @@ class MemoryRetrievalManager(
         }
 
         /**
-         * Removes near-duplicate auto-extracted facts while always preserving order and user-locked facts.
-         * Never collapses facts belonging to different subjects.
+         * Removes near-duplicate auto-extracted facts via MMR (>= 0.75f overlap) while always
+         * preserving order and user-locked facts. Never collapses facts belonging to different subjects.
          */
         internal fun deduplicateFacts(
             facts: List<MemoryFactEntity>,
-            threshold: Float = NEAR_DUPLICATE_JACCARD_THRESHOLD
+            threshold: Float = MMR_OVERLAP_THRESHOLD
         ): List<MemoryFactEntity> {
             if (facts.size <= 1) return facts
             val kept = ArrayList<MemoryFactEntity>(facts.size)
@@ -209,7 +295,10 @@ class MemoryRetrievalManager(
                 val isDup = !fact.userCorrected && keptMeta.any { (prevSubj, prevFull, prevStems) ->
                     prevSubj == normSubj && (
                         prevFull == normFull ||
-                            (stems.size >= 3 && prevStems.size >= 3 && jaccardStemSimilarity(stems, prevStems) >= minOf(threshold, 0.70f))
+                            (stems.size >= 3 && prevStems.size >= 3 && (
+                                jaccardStemSimilarity(stems, prevStems) >= minOf(threshold, 0.75f) ||
+                                    TurkishTextAnalyzer.stemOverlapRatio(prevFull, normFull) >= threshold
+                                ))
                         )
                 }
                 if (!isDup) {
@@ -222,48 +311,21 @@ class MemoryRetrievalManager(
 
         internal fun deduplicateEvents(
             events: List<MemoryEventEntity>,
-            threshold: Float = NEAR_DUPLICATE_JACCARD_THRESHOLD
-        ): List<MemoryEventEntity> {
-            if (events.size <= 1) return events
-            val kept = ArrayList<MemoryEventEntity>(events.size)
-            val keptMeta = ArrayList<Pair<String, Set<String>>>(events.size)
-            for (ev in events) {
-                val searchable = LivingMemoryCodec.toSearchableText(ev.description)
-                val norm = TurkishTextAnalyzer.normalize(searchable)
-                val stems = TurkishTextAnalyzer.extractStems(searchable).toSet()
-                val isDup = keptMeta.any { (prevNorm, prevStems) ->
-                    prevNorm == norm ||
-                        (stems.size >= 3 && prevStems.size >= 3 && jaccardStemSimilarity(stems, prevStems) >= threshold)
-                }
-                if (!isDup) {
-                    kept.add(ev)
-                    keptMeta.add(Pair(norm, stems))
-                }
-            }
-            return kept
-        }
+            threshold: Float = MMR_OVERLAP_THRESHOLD
+        ): List<MemoryEventEntity> = applyMmrDiversityFilter(
+            candidates = events,
+            threshold = threshold,
+            textSelector = { LivingMemoryCodec.toSearchableText(it.description) }
+        )
 
         internal fun deduplicateFragments(
             fragments: List<MemoryFragmentEntity>,
-            threshold: Float = NEAR_DUPLICATE_JACCARD_THRESHOLD
-        ): List<MemoryFragmentEntity> {
-            if (fragments.size <= 1) return fragments
-            val kept = ArrayList<MemoryFragmentEntity>(fragments.size)
-            val keptMeta = ArrayList<Pair<String, Set<String>>>(fragments.size)
-            for (frag in fragments) {
-                val norm = TurkishTextAnalyzer.normalize(frag.content)
-                val stems = TurkishTextAnalyzer.extractStems(frag.content).toSet()
-                val isDup = keptMeta.any { (prevNorm, prevStems) ->
-                    prevNorm == norm ||
-                        (stems.size >= 3 && prevStems.size >= 3 && jaccardStemSimilarity(stems, prevStems) >= threshold)
-                }
-                if (!isDup) {
-                    kept.add(frag)
-                    keptMeta.add(Pair(norm, stems))
-                }
-            }
-            return kept
-        }
+            threshold: Float = MMR_OVERLAP_THRESHOLD
+        ): List<MemoryFragmentEntity> = applyMmrDiversityFilter(
+            candidates = fragments,
+            threshold = threshold,
+            textSelector = { it.content }
+        )
 
         internal fun parseAiRagDecision(raw: String): Pair<List<String>, List<String>>? {
             val cleaned = raw
@@ -914,13 +976,36 @@ class MemoryRetrievalManager(
         candidates.sortedByDescending { it.entityScore }.forEachIndexed { i, c -> entRanks[c.microId] = i + 1 }
 
         for (c in candidates) {
-            c.rrfScore = MemoryEngine.rrfScore(
+            val baseRrf = MemoryEngine.rrfScore(
                 semRank = semRanks[c.microId] ?: candidates.size,
                 lexRank = lexRanks[c.microId] ?: candidates.size,
                 entityRank = entRanks[c.microId] ?: candidates.size,
                 boost = c.extraBoost,
                 remoteDenseRank = remoteDenseRanks[c.microId]
             )
+            // v2 Multi-Signal calibration: 0.40 BM25 + 0.25 Semantic + 0.15 Entity/Alias + 0.10 Importance + 0.10 Recency
+            val bm25Norm = (c.lexScore / (c.lexScore + 1.0f)).coerceIn(0f, 1f)
+            val semNorm = (c.remoteSemScore ?: c.semScore).coerceIn(0f, 1f)
+            val entNorm = (c.entityScore / 1.5f).coerceIn(0f, 1f)
+            val impNorm = when (c) {
+                is HybridCandidate.FactCand -> if (c.fact.userCorrected) 1.0f else when (MemoryLifecycleCodec.parse(c.fact.confidence).tier) {
+                    MemoryTier.CORE -> 0.90f
+                    MemoryTier.ARC -> 0.65f
+                    MemoryTier.EPHEMERAL -> 0.40f
+                    MemoryTier.DISCARD -> 0.0f
+                }
+                is HybridCandidate.EventCand -> (c.event.importanceScore.coerceIn(10, 100) / 100f)
+                is HybridCandidate.CheckpointCand -> if (c.checkpoint.isEpochSummary) 0.75f else 0.60f
+                is HybridCandidate.FragmentCand -> 0.45f
+            }
+            val recNorm = when (c) {
+                is HybridCandidate.FactCand -> recencyBoost(c.fact.lastConfirmedAt, now, 168.0)
+                is HybridCandidate.EventCand -> recencyBoost(c.event.timestamp, now, 120.0)
+                is HybridCandidate.CheckpointCand -> recencyBoost(c.checkpoint.timestamp, now, 168.0)
+                is HybridCandidate.FragmentCand -> recencyBoost(c.fragment.createdAt, now, 96.0)
+            }
+            val multiSignal = computeMultiSignalScore(bm25Norm, semNorm, entNorm, impNorm, recNorm)
+            c.rrfScore = baseRrf + (multiSignal * MemoryEngine.RRF_UNIT * 0.95f)
         }
 
         return candidates.sortedByDescending { it.rrfScore }
@@ -974,24 +1059,50 @@ class MemoryRetrievalManager(
         // Detect relative-time / anaphoric cues ("Bana dünkinden yap", "sabahki kahve", "aynısından")
         val temporalTarget = RelativeTimeCueResolver.resolveTemporalTarget(lastUserMsg, bot.storyDayCounter)
 
-        // ── ROUTE 1A: Trivial Casual Message (0 AI tokens, <10 ms) ───────────────
-        // Never shortcut when a relative-time/anaphoric reference is present!
-        if (temporalTarget == null && resolvedGraphNote == null && lastUserMsg.isNotBlank() && MemoryEngine.isTrivialCasualMessage(lastUserMsg)) {
-            val pinnedFacts = index.facts
+        val allSagaSummaries = index.checkpoints
+            .map { it.entity }
+            .filter { it.isEpochSummary }
+            .sortedBy { it.checkpointNumber }
+            .takeLast(2)
+        val regularCheckpoints = index.checkpoints
+            .map { it.entity }
+            .filter { !it.isEpochSummary }
+            .sortedByDescending { it.checkpointNumber }
+
+        // ── ROUTE 1A: Short / Casual Message (0 AI tokens, <10 ms, ZERO AMNESIA) ──
+        // Never shortcut when a relative-time/anaphoric reference or past recall cue is present!
+        if (temporalTarget == null &&
+            resolvedGraphNote == null &&
+            !hasPastReferenceCue(lastUserMsg) &&
+            lastUserMsg.isNotBlank() &&
+            MemoryEngine.isTrivialCasualMessage(lastUserMsg)
+        ) {
+            val coreOrLockedFacts = index.facts
                 .map { it.entity }
-                .filter { it.userCorrected && !MemoryLifecycleCodec.isDisputed(it.confidence) }
-                .sortedByDescending { it.lastConfirmedAt }
-                .take(3)
-            val latestCheckpoint = index.checkpoints
+                .filter { f ->
+                    !MemoryLifecycleCodec.isDisputed(f.confidence) &&
+                        (f.userCorrected || MemoryLifecycleCodec.parse(f.confidence).tier == MemoryTier.CORE)
+                }
+                .sortedWith(
+                    compareByDescending<MemoryFactEntity> { it.userCorrected }
+                        .thenByDescending { it.lastConfirmedAt }
+                )
+                .take(6)
+            val latestTwoEvents = index.events
                 .map { it.entity }
-                .sortedByDescending { it.checkpointNumber }
-                .take(1)
+                .sortedByDescending { it.timestamp }
+                .take(2)
+            val latestTwoFragments = index.fragments
+                .map { it.entity }
+                .sortedByDescending { it.createdAt }
+                .take(2)
+            val latestCheckpoint = regularCheckpoints.take(1)
             val budget = MemoryEngine.computeDynamicMemoryBudget(MemoryEngine.RagRouteMode.HYBRID_FAST, modelContextWindowTokens)
             val packed = MemoryEngine.buildBoundedMemoryBlock(
-                facts = pinnedFacts,
-                events = emptyList(),
+                facts = coreOrLockedFacts,
+                events = latestTwoEvents,
                 checkpoints = latestCheckpoint,
-                fragments = emptyList(),
+                fragments = latestTwoFragments,
                 maxTokens = budget,
                 graphResolutionNote = resolvedGraphNote
             )
@@ -1006,7 +1117,8 @@ class MemoryRetrievalManager(
                 routeMode = MemoryEngine.RagRouteMode.HYBRID_FAST,
                 aiSelectorInvoked = false,
                 temporalTargetMatched = false,
-                graphResolutionNote = resolvedGraphNote
+                graphResolutionNote = resolvedGraphNote,
+                sagaSummaries = allSagaSummaries
             )
         }
 
@@ -1161,12 +1273,8 @@ Eğer kullanıcı çok soyut/dolaylı bir konuya değindiyse ve aşağıdaki ada
         }
         val dynamicBudget = MemoryEngine.computeDynamicMemoryBudget(finalRouteMode, modelContextWindowTokens)
 
-        // Assemble final lists:
-        // - Always include latest 2 checkpoints as fixed pyramid base (Section 5.4); older checkpoints ONLY if picked!
-        val latestTwoCheckpoints = index.checkpoints
-            .map { it.entity }
-            .sortedByDescending { it.checkpointNumber }
-            .take(2)
+        // Always include latest 2 regular checkpoints as fixed pyramid base; Saga summaries kept separately (1-2 max)
+        val latestTwoCheckpoints = regularCheckpoints.take(2)
 
         val selectedFacts = LinkedHashMap<Long, MemoryFactEntity>()
         val selectedEvents = LinkedHashMap<Long, MemoryEventEntity>()
@@ -1179,7 +1287,9 @@ Eğer kullanıcı çok soyut/dolaylı bir konuya değindiyse ve aşağıdaki ada
                 when (val cand = candById[id]) {
                     is HybridCandidate.FactCand -> selectedFacts[cand.fact.id] = cand.fact
                     is HybridCandidate.EventCand -> selectedEvents[cand.event.id] = cand.event
-                    is HybridCandidate.CheckpointCand -> selectedCheckpoints[cand.checkpoint.checkpointNumber] = cand.checkpoint
+                    is HybridCandidate.CheckpointCand -> if (!cand.checkpoint.isEpochSummary) {
+                        selectedCheckpoints[cand.checkpoint.checkpointNumber] = cand.checkpoint
+                    }
                     is HybridCandidate.FragmentCand -> selectedFragments[cand.fragment.id] = cand.fragment
                     null -> {}
                 }
@@ -1205,23 +1315,42 @@ Eğer kullanıcı çok soyut/dolaylı bir konuya değindiyse ve aşağıdaki ada
                 selectedEvents[it.event.id] = it.event
             }
             allRanked.filterIsInstance<HybridCandidate.CheckpointCand>()
+                .filter { !it.checkpoint.isEpochSummary }
                 .filter { c -> latestTwoCheckpoints.none { it.checkpointNumber == c.checkpoint.checkpointNumber } }
                 .filter { it.semScore >= 0.16f || it.lexScore >= 0.16f }
                 .take(2)
                 .forEach { selectedCheckpoints[it.checkpoint.checkpointNumber] = it.checkpoint }
             allRanked.filterIsInstance<HybridCandidate.FragmentCand>()
                 .filter { it.semScore >= 0.15f || it.lexScore >= 0.15f }
-                .take(3)
+                .take(5)
                 .forEach { selectedFragments[it.fragment.id] = it.fragment }
         }
 
-        // Always keep the latest 2 checkpoints as the fixed base of the 50-message pyramid
+        // Always keep the latest 2 checkpoints as the fixed base of the O(1) pyramid
         latestTwoCheckpoints.forEach { selectedCheckpoints.putIfAbsent(it.checkpointNumber, it) }
         val orderedCheckpoints = selectedCheckpoints.values.sortedBy { it.checkpointNumber }
 
         val dedupedFacts = deduplicateFacts(selectedFacts.values.toList())
         val dedupedEvents = deduplicateEvents(selectedEvents.values.toList())
         val dedupedFragments = deduplicateFragments(selectedFragments.values.toList())
+
+        // ── L3 Cold Archive & Historical Message Deep Recall (<15 ms) ───────────
+        val pastCuePresent = hasPastReferenceCue(lastUserMsg)
+        val topActiveSignal = maxOf(
+            topFactConf,
+            allRanked.firstOrNull()?.let { c -> maxOf(c.semScore, (c.lexScore / (c.lexScore + 1f))) } ?: 0f
+        )
+        val deepRecallResult = if (lastUserMsg.isNotBlank() && (pastCuePresent || topActiveSignal < DEEP_RECALL_WEAK_SCORE_THRESHOLD)) {
+            deepRecallFromColdArchive(
+                botId = bot.id,
+                queryText = lastUserMsg,
+                recentMessages = recentMessages,
+                currentStoryDay = bot.storyDayCounter,
+                reWarmToActive = pastCuePresent
+            )
+        } else {
+            DeepRecallResult()
+        }
 
         val packed = MemoryEngine.buildBoundedMemoryBlock(
             facts = dedupedFacts,
@@ -1246,8 +1375,285 @@ Eğer kullanıcı çok soyut/dolaylı bir konuya değindiyse ve aşağıdaki ada
             topHybridConfidence = topFactConf,
             hybridConfidenceGap = factGap,
             temporalTargetMatched = temporalTarget != null,
-            graphResolutionNote = resolvedGraphNote
+            graphResolutionNote = resolvedGraphNote,
+            deepRecallItems = deepRecallResult.items,
+            sagaSummaries = allSagaSummaries,
+            reWarmedFactIds = deepRecallResult.reWarmedFactIds
         )
+    }
+
+    /**
+     * Automatic L3 Cold Archive & Historical Raw Message Deep Recall (<15 ms, 0 AI tokens).
+     * 1. Searches L3 Cold Archived facts (`supersededBy == -1L`), all Checkpoints, and Saga Summaries
+     *    using Turkish stem BM25 + entity overlap.
+     * 2. If still no concrete match and query carries a proper noun or distinct keyword, runs
+     *    [searchHistoricalMessagesFallback] over Room `messages` outside the active window (max 2 snippets).
+     * 3. Returns up to 3 MMR-deduplicated items for `[DERİN HAFIZA HATIRLAMASI]` and re-warms matched
+     *    L3 facts by updating `lastConfirmedAt` (and restoring to active L1/L2 when [reWarmToActive] is true).
+     */
+    suspend fun deepRecallFromColdArchive(
+        botId: String,
+        queryText: String,
+        recentMessages: List<MessageEntity> = emptyList(),
+        currentStoryDay: Long = 1L,
+        reWarmToActive: Boolean = true,
+        maxItems: Int = 3
+    ): DeepRecallResult = withContext(Dispatchers.IO) {
+        val cleanQuery = queryText.trim()
+        if (cleanQuery.length < 3) return@withContext DeepRecallResult()
+
+        val queryStems = TurkishTextAnalyzer.extractStems(cleanQuery).toSet()
+        val queryEntities = TurkishTextAnalyzer.extractProperNouns(cleanQuery)
+        val normQuery = TurkishTextAnalyzer.normalize(cleanQuery)
+        if (queryStems.isEmpty() && queryEntities.isEmpty()) return@withContext DeepRecallResult()
+
+        data class DeepCand(
+            val label: String,
+            val score: Float,
+            val rawText: String,
+            val coldFact: MemoryFactEntity? = null,
+            val isCheckpoint: Boolean = false
+        )
+
+        val candidates = mutableListOf<DeepCand>()
+
+        // 1) Scan L3 Cold Archived facts (supersededBy == -1L)
+        val coldFacts = try {
+            memoryCheckpointDao.getArchivedFactsForBot(botId)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Exception) {
+            emptyList()
+        }
+
+        val allCheckpoints = try {
+            memoryCheckpointDao.getCheckpointsForBot(botId)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Exception) {
+            emptyList()
+        }
+
+        val corpusStemSets = ArrayList<Set<String>>(coldFacts.size + allCheckpoints.size)
+        val factStemList = coldFacts.map { f ->
+            val raw = "${f.subject} ${f.key} ${f.value}"
+            val stems = TurkishTextAnalyzer.extractStems(raw)
+            val counts = stems.groupingBy { it }.eachCount()
+            corpusStemSets.add(stems.toSet())
+            Triple(f, stems, counts)
+        }
+        val cpStemList = allCheckpoints.map { cp ->
+            val raw = cp.epochSummary
+            val stems = TurkishTextAnalyzer.extractStems(raw)
+            val counts = stems.groupingBy { it }.eachCount()
+            corpusStemSets.add(stems.toSet())
+            Triple(cp, stems, counts)
+        }
+
+        val idfMap = buildIdfMapFromStems(queryStems, corpusStemSets)
+        val avgLen = corpusStemSets.map { it.size }.average().toFloat().takeIf { it > 1f } ?: 12f
+
+        for ((fact, stems, counts) in factStemList) {
+            val raw = "${fact.subject} ${fact.key} ${fact.value}"
+            val normRaw = TurkishTextAnalyzer.normalize(raw)
+            val bm25 = computeBm25Score(queryStems, counts, stems.size.coerceAtLeast(1), idfMap, avgLen)
+            val bm25Norm = (bm25 / (bm25 + 1.0f)).coerceIn(0f, 1f)
+            val overlap = if (queryStems.isNotEmpty()) {
+                queryStems.count { it in counts }.toFloat() / queryStems.size.toFloat()
+            } else 0f
+            val entityHit = if (queryEntities.any { ent -> ent.length >= 3 && normRaw.contains(ent) }) 0.30f else 0f
+            val score = (bm25Norm * 0.55f) + (overlap * 0.35f) + entityHit
+            if (score >= 0.24f || (overlap >= 0.45f && counts.keys.any { it in queryStems })) {
+                val meta = MemoryLifecycleCodec.parse(fact.confidence)
+                val dayTag = if (meta.createdStoryDay > 0L) "Gün #${meta.createdStoryDay}" else "Arşiv"
+                candidates.add(
+                    DeepCand(
+                        label = "[Soğuk Arşiv | $dayTag] (${fact.subject}|${fact.key}): ${fact.value}",
+                        score = score,
+                        rawText = raw,
+                        coldFact = fact
+                    )
+                )
+            }
+        }
+
+        for ((cp, stems, counts) in cpStemList) {
+            val raw = cp.epochSummary
+            val normRaw = TurkishTextAnalyzer.normalize(raw)
+            val bm25 = computeBm25Score(queryStems, counts, stems.size.coerceAtLeast(1), idfMap, avgLen)
+            val bm25Norm = (bm25 / (bm25 + 1.0f)).coerceIn(0f, 1f)
+            val overlap = if (queryStems.isNotEmpty()) {
+                queryStems.count { it in counts }.toFloat() / queryStems.size.toFloat()
+            } else 0f
+            val entityHit = if (queryEntities.any { ent -> ent.length >= 3 && normRaw.contains(ent) }) 0.25f else 0f
+            val score = (bm25Norm * 0.50f) + (overlap * 0.35f) + entityHit
+            if (score >= 0.24f) {
+                val tag = if (cp.isEpochSummary) "Saga Özeti (Mesaj ${cp.messageRangeStart}-${cp.messageRangeEnd})" else "Sahne #${cp.checkpointNumber}"
+                candidates.add(
+                    DeepCand(
+                        label = "[$tag]: ${raw.take(180)}",
+                        score = score,
+                        rawText = raw,
+                        isCheckpoint = true
+                    )
+                )
+            }
+        }
+
+        val mmrPicked = applyMmrDiversityFilter(
+            candidates = candidates.sortedByDescending { it.score },
+            threshold = MMR_OVERLAP_THRESHOLD,
+            textSelector = { it.rawText }
+        ).take(maxItems)
+
+        val finalItems = mutableListOf<String>()
+        val reWarmedIds = mutableListOf<Long>()
+        var coldFactMatches = 0
+        var cpMatches = 0
+        val now = System.currentTimeMillis()
+
+        for (picked in mmrPicked) {
+            finalItems.add(picked.label)
+            val cf = picked.coldFact
+            if (cf != null) {
+                coldFactMatches++
+                reWarmedIds.add(cf.id)
+                try {
+                    val meta = MemoryLifecycleCodec.parse(cf.confidence)
+                    val refreshedMeta = meta.copy(
+                        accessCount = meta.accessCount + 1,
+                        lastAccessStoryDay = maxOf(meta.lastAccessStoryDay, currentStoryDay.coerceAtLeast(1L)),
+                        expiresStoryDay = if (meta.tier == MemoryTier.EPHEMERAL) currentStoryDay + 5L else if (meta.tier == MemoryTier.ARC) currentStoryDay + 14L else 0L
+                    )
+                    val updatedFact = cf.copy(
+                        lastConfirmedAt = now,
+                        confidence = MemoryLifecycleCodec.encode(refreshedMeta),
+                        supersededBy = if (reWarmToActive) null else cf.supersededBy
+                    )
+                    memoryFactDao.updateFact(updatedFact)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Exception) {}
+            } else if (picked.isCheckpoint) {
+                cpMatches++
+            }
+        }
+
+        if (reWarmToActive && reWarmedIds.isNotEmpty()) {
+            invalidateBotCache(botId)
+        }
+
+        // 2) Historical Raw Message Fallback if L3 Cold Archive & Checkpoints yielded no concrete match
+        var histMatches = 0
+        if (finalItems.isEmpty() && messageDao != null) {
+            val oldestActiveTs = recentMessages.minOfOrNull { it.timestamp } ?: Long.MAX_VALUE
+            val histSnippets = searchHistoricalMessagesFallback(
+                botId = botId,
+                queryText = cleanQuery,
+                activeWindowOldestTimestamp = oldestActiveTs,
+                maxSnippets = 2
+            )
+            histMatches = histSnippets.size
+            finalItems.addAll(histSnippets)
+        }
+
+        DeepRecallResult(
+            items = finalItems.take(maxItems),
+            reWarmedFactIds = reWarmedIds,
+            matchedFromColdFacts = coldFactMatches,
+            matchedFromCheckpoints = cpMatches,
+            matchedFromHistoricalMessages = histMatches
+        )
+    }
+
+    /**
+     * Lightweight fallback scan over older Room `messages` outside the active L0 window
+     * when L1/L2/L3 produced no concrete match and the user query has a proper noun or distinct keyword.
+     * Returns at most [maxSnippets] (default 2) concise historical message excerpts.
+     */
+    suspend fun searchHistoricalMessagesFallback(
+        botId: String,
+        queryText: String,
+        activeWindowOldestTimestamp: Long = Long.MAX_VALUE,
+        maxSnippets: Int = 2
+    ): List<String> = withContext(Dispatchers.IO) {
+        val dao = messageDao ?: return@withContext emptyList()
+        val cleanQuery = queryText.trim()
+        if (cleanQuery.length < 3) return@withContext emptyList()
+
+        val properNouns = TurkishTextAnalyzer.extractProperNouns(cleanQuery)
+        val distinctKeywords = TurkishTextAnalyzer.tokenize(cleanQuery)
+            .filter { it.length >= 4 && it !in TurkishTextAnalyzer.STOP_WORDS }
+            .distinct()
+        val queryStems = TurkishTextAnalyzer.extractStems(cleanQuery).toSet()
+
+        if (properNouns.isEmpty() && distinctKeywords.isEmpty()) return@withContext emptyList()
+
+        val searchTerms = (properNouns.toList() + distinctKeywords)
+            .map { it.trim() }
+            .filter { it.length >= 3 }
+            .distinct()
+            .take(4)
+
+        val candidateMsgs = LinkedHashMap<String, MessageEntity>()
+        for (term in searchTerms) {
+            val hits = try {
+                dao.searchOlderMessages(botId, term, activeWindowOldestTimestamp, limit = 6)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Exception) {
+                emptyList()
+            }
+            hits.forEach { candidateMsgs.putIfAbsent(it.id, it) }
+        }
+
+        // Turkish stem fallback if raw LIKE missed suffixed forms (e.g. "anahtarı" vs "anahtarın")
+        if (candidateMsgs.isEmpty() && queryStems.isNotEmpty()) {
+            val olderSnapshot = try {
+                dao.getOlderMessagesSnapshot(botId, activeWindowOldestTimestamp, limit = 250)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Exception) {
+                emptyList()
+            }
+            for (msg in olderSnapshot) {
+                val msgStems = TurkishTextAnalyzer.extractStems(msg.text).toSet()
+                val hits = queryStems.count { it in msgStems }
+                if (hits >= 1 && (hits >= 2 || properNouns.any { TurkishTextAnalyzer.normalize(msg.text).contains(it) } ||
+                        distinctKeywords.any { kw -> kw.length >= 5 && TurkishTextAnalyzer.normalize(msg.text).contains(kw.take(5)) })
+                ) {
+                    candidateMsgs[msg.id] = msg
+                }
+            }
+        }
+
+        if (candidateMsgs.isEmpty()) return@withContext emptyList()
+
+        val scored = candidateMsgs.values.map { msg ->
+            val cleanText = msg.text.replace(Regex("""\[\[STATE_JSON[\s\S]*?\]\]"""), "")
+                .replace(Regex("""\s+"""), " ")
+                .trim()
+            val normMsg = TurkishTextAnalyzer.normalize(cleanText)
+            val msgStems = TurkishTextAnalyzer.extractStems(cleanText).toSet()
+            val stemHits = queryStems.count { it in msgStems }.toFloat() / queryStems.size.coerceAtLeast(1).toFloat()
+            val propHits = properNouns.count { normMsg.contains(it) } * 0.40f
+            val kwHits = distinctKeywords.count { normMsg.contains(it) } * 0.25f
+            Pair(msg to cleanText, stemHits + propHits + kwHits)
+        }
+            .filter { it.first.second.isNotBlank() && it.second > 0.15f }
+            .sortedByDescending { it.second }
+
+        val diverse = applyMmrDiversityFilter(
+            candidates = scored,
+            threshold = MMR_OVERLAP_THRESHOLD,
+            textSelector = { it.first.second }
+        ).take(maxSnippets)
+
+        diverse.map { (pair, _) ->
+            val (msg, cleanText) = pair
+            val speaker = if (msg.role == "user") "Kullanıcı" else "Karakter"
+            "[Geçmiş Mesaj ($speaker)]: ${cleanText.take(150)}"
+        }
     }
 
     /**

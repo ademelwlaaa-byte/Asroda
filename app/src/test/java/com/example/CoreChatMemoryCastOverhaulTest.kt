@@ -198,14 +198,14 @@ class CoreChatMemoryCastOverhaulTest {
         assertTrue("Salience 9 landmark event after 4+ message gap must commit", climaxAllowed)
         assertEquals(2, db.memoryEventDao().getActiveEvents(botId).size)
 
-        // 6. Pure gate check for per-story-day quota (4 events on same day blocks non-landmark salience 8)
+        // 6. Pure gate check for per-story-day quota (MAX_NEW_MEMORIES_PER_STORY_DAY events on same day blocks non-landmark salience 8)
         val dayQuotaGate = LivingMemoryPolicy.evaluateGate(
             salience = 8,
             currentMessageCount = 40,
             lastMemoryMessageCount = 20,
             nowMs = 500_000L,
             latestEventTimestampMs = 100_000L,
-            sameStoryDayEventCount = 4
+            sameStoryDayEventCount = LivingMemoryPolicy.MAX_NEW_MEMORIES_PER_STORY_DAY
         )
         assertFalse("Per-story-day soft quota must throttle non-landmark spam", dayQuotaGate.allowed)
     }

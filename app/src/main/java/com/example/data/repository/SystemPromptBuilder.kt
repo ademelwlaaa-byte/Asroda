@@ -69,7 +69,9 @@ object SystemPromptBuilder {
         val latestUserMessage: String = "",
         val isPureOocTurn: Boolean = false,
         val sensitiveTriggerDirective: String = "",
-        val lorebookPromptBlock: String = ""
+        val lorebookPromptBlock: String = "",
+        val deepRecallItems: List<String> = emptyList(),
+        val sagaSummaries: List<MemoryCheckpointEntity> = emptyList()
     )
 
     private val TR_LOCALE = java.util.Locale.forLanguageTag("tr-TR")
@@ -366,6 +368,16 @@ object SystemPromptBuilder {
                 if (hasBudgetFor(toolHint)) sb.appendLine(toolHint)
             }
         }
+        if (input.deepRecallItems.isNotEmpty()) {
+            sb.appendLine("\n[DERİN HAFIZA HATIRLAMASI]")
+            input.deepRecallItems.take(3).forEach { deepLine ->
+                val clean = deepLine.replace(Regex("\\s+"), " ").trim()
+                if (clean.isNotBlank()) {
+                    val line = "- $clean"
+                    if (hasBudgetFor(line)) sb.appendLine(line)
+                }
+            }
+        }
         if (input.starredAnchorMessages.isNotEmpty()) {
             sb.appendLine("\n[YILDIZLI ÖNEMLİ ANLAR — KULLANICI İŞARETLEDİ (UNUTMA)]")
             input.starredAnchorMessages.takeLast(starredLimit).forEach { starred ->
@@ -387,9 +399,23 @@ object SystemPromptBuilder {
                 if (hasBudgetFor(line)) sb.appendLine(line)
             }
         }
-        if (input.recentCheckpoints.isNotEmpty()) {
+        val sagaEntries = (input.sagaSummaries + input.recentCheckpoints.filter { it.isEpochSummary })
+            .distinctBy { it.checkpointNumber }
+            .takeLast(2)
+        val regularCheckpoints = input.recentCheckpoints.filterNot { it.isEpochSummary }
+        if (sagaEntries.isNotEmpty()) {
+            sb.appendLine("\n[HİKÂYE DÖNEM ÖZETLERİ (SAGA)]")
+            sagaEntries.forEach { saga ->
+                val cleanSaga = EmochiRepository.cleanEmotionTags(saga.epochSummary).replace(Regex("\\s+"), " ").trim()
+                if (cleanSaga.isNotBlank()) {
+                    val line = "- [Dönem ${saga.messageRangeStart}-${saga.messageRangeEnd}]: $cleanSaga"
+                    if (hasBudgetFor(line)) sb.appendLine(line)
+                }
+            }
+        }
+        if (regularCheckpoints.isNotEmpty()) {
             sb.appendLine("\n[GEÇMİŞ SAHNE ZİNCİRİ (UZUN DÖNEM HAFIZA)]")
-            input.recentCheckpoints.take(checkpointLimit).forEach { cp ->
+            regularCheckpoints.take(minOf(checkpointLimit, 2)).forEach { cp ->
                 val cleanCp = EmochiRepository.cleanEmotionTags(cp.summaryText).replace(Regex("\\s+"), " ").trim()
                 if (cleanCp.isNotBlank()) {
                     val line = "- $cleanCp"

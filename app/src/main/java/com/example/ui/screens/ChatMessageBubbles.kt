@@ -95,6 +95,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.BlendMode
@@ -102,6 +103,8 @@ import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import coil.compose.AsyncImage
+import coil.request.ImageRequest
 import com.example.data.local.BotEntity
 import com.example.data.local.MessageEntity
 import com.example.ui.animation.CosmicSparkleBurst
@@ -724,6 +727,7 @@ internal fun ChatUserMessageItem(
     onToggleStar: () -> Unit,
     onEdit: () -> Unit,
     onRewind: () -> Unit,
+    onBranchFromHere: (() -> Unit)? = null,
     onDelete: () -> Unit
 ) {
     val clipboardManager = LocalClipboardManager.current
@@ -979,11 +983,12 @@ internal fun ChatUserMessageItem(
                     label: String,
                     isDanger: Boolean = false,
                     isActive: Boolean = false,
+                    pillModifier: Modifier = Modifier,
                     onClick: () -> Unit
                 ) {
                     val pillInteraction = remember { MutableInteractionSource() }
                     Row(
-                        modifier = Modifier
+                        modifier = pillModifier
                             .height(40.dp)
                             .cosmicTapSpring(
                                 interactionSource = pillInteraction,
@@ -1088,6 +1093,15 @@ internal fun ChatUserMessageItem(
                             showSecondaryUserActions = false
                             onRewind()
                         }
+                        if (onBranchFromHere != null) {
+                            UserGlassActionPill(
+                                label = "🌿 Buradan Dallan",
+                                pillModifier = Modifier.testTag("msg_menu_branch_${msg.id}")
+                            ) {
+                                showSecondaryUserActions = false
+                                onBranchFromHere()
+                            }
+                        }
                         UserGlassActionPill(label = "🗑️ Sil", isDanger = true) {
                             showSecondaryUserActions = false
                             onDelete()
@@ -1155,10 +1169,29 @@ internal fun ChatBotMessageItem(
     onToggleStar: () -> Unit,
     onEdit: () -> Unit,
     onRewind: () -> Unit,
-    onDelete: () -> Unit
+    onDelete: () -> Unit,
+    olderVersionPreview: com.example.ui.viewmodel.OlderVersionPreviewState? = null,
+    isGeneratingSceneImage: Boolean = false,
+    guestBotsById: Map<String, BotEntity> = emptyMap(),
+    onSwitchVersion: ((Int) -> Unit)? = null,
+    onForkFromPreviewedVersion: (() -> Unit)? = null,
+    onDismissOlderVersionPreview: (() -> Unit)? = null,
+    onBranchFromHere: (() -> Unit)? = null,
+    onGenerateSceneImage: (() -> Unit)? = null,
+    onInspectSceneImage: (() -> Unit)? = null
 ) {
     val clipboardManager = LocalClipboardManager.current
     val context = LocalContext.current
+    val isSceneImageEnabled by com.example.util.AppFeatureFlags.sceneImage.collectAsStateWithLifecycle()
+    val isGuestSpeaker = msg.speakerBotId.isNotBlank() && msg.speakerBotId != bot.id && msg.speakerName.isNotBlank()
+    val guestBot = remember(msg.speakerBotId, guestBotsById) { guestBotsById[msg.speakerBotId] }
+    val effectiveAvatarUrl = if (isGuestSpeaker) guestBot?.avatarUrl.orEmpty() else bot.avatarUrl
+    val effectiveInitial = if (isGuestSpeaker) {
+        msg.speakerName.trim().firstOrNull { it.isLetterOrDigit() }?.uppercase() ?: "K"
+    } else {
+        avatarInitial
+    }
+    var sceneImageExpanded by remember(msg.id) { mutableStateOf(true) }
     var starBurstTrigger by remember(msg.id) { mutableIntStateOf(0) }
     val botBubbleInteraction = remember { MutableInteractionSource() }
     val isBotBubblePressed by botBubbleInteraction.collectIsPressedAsState()
@@ -1227,6 +1260,19 @@ internal fun ChatBotMessageItem(
                             cornerRadius = androidx.compose.ui.geometry.CornerRadius(26.dp.toPx(), 26.dp.toPx())
                         )
                     }
+                    if (isGuestSpeaker) {
+                        drawRoundRect(
+                            brush = Brush.linearGradient(
+                                listOf(
+                                    Color(0x6634D399),
+                                    Color(0x55FBBF24),
+                                    Color(0x3334D399)
+                                )
+                            ),
+                            cornerRadius = androidx.compose.ui.geometry.CornerRadius(24.dp.toPx(), 24.dp.toPx()),
+                            style = androidx.compose.ui.graphics.drawscope.Stroke(width = 1.6.dp.toPx())
+                        )
+                    }
                 }
                 .combinedClickable(
                     interactionSource = botBubbleInteraction,
@@ -1265,34 +1311,42 @@ internal fun ChatBotMessageItem(
                 }
                 val fallbackSigilText: @Composable () -> Unit = {
                     Text(
-                        text = avatarInitial,
+                        text = effectiveInitial,
                         fontSize = 19.sp,
                         fontWeight = FontWeight.Normal,
                         fontFamily = DisplaySerifFontFamily,
                         style = TextStyle(
                             brush = Brush.verticalGradient(
-                                colors = listOf(
-                                    Color(0xFFFFFFFF),
-                                    Color(0xFFE9D5FF),
-                                    Color(0xFFC084FC)
-                                )
+                                colors = if (isGuestSpeaker) {
+                                    listOf(Color(0xFFFFFFFF), Color(0xFFD1FAE5), Color(0xFF34D399))
+                                } else {
+                                    listOf(
+                                        Color(0xFFFFFFFF),
+                                        Color(0xFFE9D5FF),
+                                        Color(0xFFC084FC)
+                                    )
+                                }
                             ),
                             shadow = Shadow(
-                                color = Color(0xCCA855F7),
+                                color = if (isGuestSpeaker) Color(0xCC10B981) else Color(0xCCA855F7),
                                 offset = Offset(0f, 0f),
                                 blurRadius = 10f
                             )
                         )
                     )
                 }
-                if (bot.avatarUrl.isNotBlank()) {
+                if (effectiveAvatarUrl.isNotBlank()) {
                     BotAvatarImage(
-                        avatarUrl = bot.avatarUrl,
-                        contentDescription = headerTitle,
+                        avatarUrl = effectiveAvatarUrl,
+                        contentDescription = if (isGuestSpeaker) msg.speakerName else headerTitle,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier
                             .size(bW * (54f / 841f))
-                            .clip(CircleShape),
+                            .clip(CircleShape)
+                            .then(
+                                if (isGuestSpeaker) Modifier.border(1.3.dp, Color(0xCC34D399), CircleShape)
+                                else Modifier
+                            ),
                         fallback = fallbackSigilText
                     )
                 } else {
@@ -1300,7 +1354,8 @@ internal fun ChatBotMessageItem(
                 }
             }
 
-            val cleanBotText = remember(msg.text) { cleanCopyText(msg.text) }
+            val displayedRawText = olderVersionPreview?.text ?: msg.text
+            val cleanBotText = remember(displayedRawText) { cleanCopyText(displayedRawText) }
             val isBotMsgAutoCollapsible = remember(isOldMessage, cleanBotText) {
                 isMessageAutoCollapsible(isOldMessage, cleanBotText)
             }
@@ -1319,9 +1374,105 @@ internal fun ChatBotMessageItem(
                     ),
                 verticalArrangement = Arrangement.SpaceBetween
             ) {
+                if (isGuestSpeaker) {
+                    Row(
+                        modifier = Modifier
+                            .padding(bottom = 6.dp)
+                            .clip(RoundedCornerShape(50))
+                            .background(Color(0x77102E2A))
+                            .border(0.85.dp, Color(0xCC34D399), RoundedCornerShape(50))
+                            .padding(horizontal = 8.dp, vertical = 2.dp)
+                            .testTag("guest_speaker_badge_${msg.id}"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            text = "✦ ${msg.speakerName}",
+                            color = Color(0xFFD1FAE5),
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            fontFamily = InterFontFamily,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+
+                if (isGeneratingSceneImage) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 8.dp)
+                            .height(56.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(Color(0x661C0B36))
+                            .border(0.9.dp, Color(0x88D8B4FE), RoundedCornerShape(14.dp))
+                            .cosmicShimmerSweep(active = true)
+                            .testTag("scene_image_loading_${msg.id}"),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "🎨 Sahne görseli hazırlanıyor...",
+                            color = Color(0xFFF3E8FF),
+                            fontSize = 11.5.sp,
+                            fontFamily = InterFontFamily
+                        )
+                    }
+                } else if (msg.sceneImagePath.isNotBlank()) {
+                    val imageFile = remember(msg.sceneImagePath) { java.io.File(msg.sceneImagePath) }
+                    if (imageFile.exists()) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 8.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(Color(0x55140826))
+                                .border(0.95.dp, Color(0x99D8B4FE), RoundedCornerShape(14.dp))
+                                .testTag("scene_image_card_${msg.id}")
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { sceneImageExpanded = !sceneImageExpanded }
+                                    .padding(horizontal = 10.dp, vertical = 5.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "🎨 Sahne Görseli",
+                                    color = Color(0xFFE9D5FF),
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontFamily = InterFontFamily
+                                )
+                                Text(
+                                    text = if (sceneImageExpanded) "Gizle" else "Göster",
+                                    color = Color(0xFFC4B5FD),
+                                    fontSize = 10.8.sp,
+                                    fontFamily = InterFontFamily
+                                )
+                            }
+                            if (sceneImageExpanded) {
+                                AsyncImage(
+                                    model = ImageRequest.Builder(context)
+                                        .data(imageFile)
+                                        .crossfade(true)
+                                        .build(),
+                                    contentDescription = "Sahne görseli",
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .aspectRatio(16f / 9f)
+                                        .clickable { onInspectSceneImage?.invoke() }
+                                )
+                            }
+                        }
+                    }
+                }
+
                 IsolatedStreamingBotBubbleText(
                     messageId = msg.id,
-                    persistedText = msg.text,
+                    persistedText = displayedRawText,
                     streamingMsgIdFlow = streamingMsgIdFlow,
                     streamingTextFlow = streamingTextFlow,
                     isStreamingThinkingFlow = isStreamingThinkingFlow,
@@ -1427,12 +1578,158 @@ internal fun ChatBotMessageItem(
 
                     IsolatedMessageTtsFooter(
                         messageId = msg.id,
-                        messageText = msg.text,
+                        messageText = displayedRawText,
                         timeFormatted = timeFormatted,
                         speakingMessageIdFlow = speakingMessageIdFlow,
                         onSpeakMessage = onSpeakMessage,
                         onStopSpeaking = onStopSpeaking
                     )
+                }
+            }
+        }
+
+        // Non-Swipe Response Version Bar ([ ‹ ] 1 / N [ › ]) — explicit buttons ONLY, zero swipe gesture!
+        if (msg.versionCount > 1 && onSwitchVersion != null) {
+            val shownIdx = (olderVersionPreview?.versionIndex ?: msg.activeVersionIndex)
+                .coerceIn(0, (msg.versionCount - 1).coerceAtLeast(0))
+            val canGoPrev = !isSending && shownIdx > 0
+            val canGoNext = !isSending && shownIdx < (msg.versionCount - 1)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 52.dp, end = 24.dp, top = 4.dp, bottom = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(50))
+                        .background(Color(0x881A0A36))
+                        .border(0.9.dp, Color(0xAAD8B4FE), RoundedCornerShape(50))
+                        .padding(horizontal = 4.dp, vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(32.dp)
+                            .clip(CircleShape)
+                            .background(if (canGoPrev) Color(0x664C1D95) else Color.Transparent)
+                            .clickable(enabled = canGoPrev) {
+                                onSwitchVersion(shownIdx - 1)
+                            }
+                            .testTag("msg_version_prev_${msg.id}"),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "‹",
+                            color = if (canGoPrev) Color.White else Color(0x55E9D5FF),
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                    Text(
+                        text = "${shownIdx + 1} / ${msg.versionCount}",
+                        color = Color(0xFFF3E8FF),
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        fontFamily = InterFontFamily,
+                        modifier = Modifier
+                            .padding(horizontal = 4.dp)
+                            .testTag("msg_version_indicator_${msg.id}")
+                    )
+                    Box(
+                        modifier = Modifier
+                            .size(32.dp)
+                            .clip(CircleShape)
+                            .background(if (canGoNext) Color(0x664C1D95) else Color.Transparent)
+                            .clickable(enabled = canGoNext) {
+                                onSwitchVersion(shownIdx + 1)
+                            }
+                            .testTag("msg_version_next_${msg.id}"),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "›",
+                            color = if (canGoNext) Color.White else Color(0x55E9D5FF),
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+                if (shownIdx == 0) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(50))
+                            .background(Color(0x66251046))
+                            .border(0.75.dp, Color(0x88C084FC), RoundedCornerShape(50))
+                            .padding(horizontal = 8.dp, vertical = 3.dp)
+                    ) {
+                        Text(
+                            text = "İlk Yanıt",
+                            color = Color(0xFFE9D5FF),
+                            fontSize = 10.5.sp,
+                            fontFamily = InterFontFamily
+                        )
+                    }
+                }
+            }
+        }
+
+        // Read-only preview bar for non-latest message version switching
+        if (olderVersionPreview != null) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 52.dp, end = 24.dp, top = 4.dp, bottom = 4.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(Color(0x99240E46))
+                    .border(0.95.dp, Color(0xCC34D399), RoundedCornerShape(14.dp))
+                    .padding(horizontal = 10.dp, vertical = 6.dp)
+                    .testTag("older_version_preview_bar_${msg.id}"),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                if (onForkFromPreviewedVersion != null) {
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(50))
+                            .background(Color(0x9910B981))
+                            .clickable(enabled = !isSending) { onForkFromPreviewedVersion() }
+                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                            .testTag("fork_from_preview_button_${msg.id}"),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "🌿 Bu Sürümden Yeni Dal Aç",
+                            color = Color.White,
+                            fontSize = 11.2.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            fontFamily = InterFontFamily,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                if (onDismissOlderVersionPreview != null) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(50))
+                            .background(Color(0x664C1D95))
+                            .clickable { onDismissOlderVersionPreview() }
+                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                            .testTag("dismiss_preview_button_${msg.id}"),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "Yalnızca Oku",
+                            color = Color(0xFFF3E8FF),
+                            fontSize = 11.sp,
+                            fontFamily = InterFontFamily,
+                            maxLines = 1
+                        )
+                    }
                 }
             }
         }
@@ -1617,6 +1914,27 @@ internal fun ChatBotMessageItem(
                                 showSecondaryAiActions = false
                                 onRewind()
                             }
+                            if (onBranchFromHere != null) {
+                                BotGlassActionPill(
+                                    label = "🌿 Buradan Dallan",
+                                    pillModifier = Modifier.testTag("msg_menu_branch_${msg.id}")
+                                ) {
+                                    onCloseMenu()
+                                    showSecondaryAiActions = false
+                                    onBranchFromHere()
+                                }
+                            }
+                            if (isSceneImageEnabled && onGenerateSceneImage != null) {
+                                BotGlassActionPill(
+                                    label = if (isGeneratingSceneImage) "🎨 Çiziliyor..." else "🎨 Sahneyi Görselleştir",
+                                    enabled = !isGeneratingSceneImage && !isSending,
+                                    pillModifier = Modifier.testTag("msg_generate_scene_image_${msg.id}")
+                                ) {
+                                    onCloseMenu()
+                                    showSecondaryAiActions = false
+                                    onGenerateSceneImage()
+                                }
+                            }
                             BotGlassActionPill(label = "✏️ Düzenle") {
                                 onCloseMenu()
                                 showSecondaryAiActions = false
@@ -1705,6 +2023,15 @@ internal fun ChatMessageTimelineList(
     onStartEdit: (MessageEntity) -> Unit,
     onRequestRewind: (String) -> Unit,
     onDeleteMessage: (String) -> Unit,
+    olderVersionPreviews: Map<String, com.example.ui.viewmodel.OlderVersionPreviewState> = emptyMap(),
+    generatingSceneImageIds: Set<String> = emptySet(),
+    guestBotsById: Map<String, BotEntity> = emptyMap(),
+    onSwitchMessageVersion: ((String, Int) -> Unit)? = null,
+    onForkFromPreviewedVersion: ((String) -> Unit)? = null,
+    onDismissOlderVersionPreview: ((String) -> Unit)? = null,
+    onRequestBranchFromMessage: ((String) -> Unit)? = null,
+    onGenerateSceneImage: ((String) -> Unit)? = null,
+    onInspectSceneImage: ((MessageEntity) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     // Precompute once in O(N) outside LazyColumn so user bubbles check reply status in O(1) instead of O(N^2)
@@ -1806,6 +2133,7 @@ internal fun ChatMessageTimelineList(
                     onToggleStar = { onToggleStar(msg.id) },
                     onEdit = { onStartEdit(msg) },
                     onRewind = { onRequestRewind(msg.id) },
+                    onBranchFromHere = onRequestBranchFromMessage?.let { cb -> { cb(msg.id) } },
                     onDelete = { onDeleteMessage(msg.id) }
                 )
             } else {
@@ -1849,7 +2177,16 @@ internal fun ChatMessageTimelineList(
                     onToggleStar = { onToggleStar(msg.id) },
                     onEdit = { onStartEdit(msg) },
                     onRewind = { onRequestRewind(msg.id) },
-                    onDelete = { onDeleteMessage(msg.id) }
+                    onDelete = { onDeleteMessage(msg.id) },
+                    olderVersionPreview = olderVersionPreviews[msg.id],
+                    isGeneratingSceneImage = msg.id in generatingSceneImageIds,
+                    guestBotsById = guestBotsById,
+                    onSwitchVersion = onSwitchMessageVersion?.let { cb -> { idx -> cb(msg.id, idx) } },
+                    onForkFromPreviewedVersion = onForkFromPreviewedVersion?.let { cb -> { cb(msg.id) } },
+                    onDismissOlderVersionPreview = onDismissOlderVersionPreview?.let { cb -> { cb(msg.id) } },
+                    onBranchFromHere = onRequestBranchFromMessage?.let { cb -> { cb(msg.id) } },
+                    onGenerateSceneImage = onGenerateSceneImage?.let { cb -> { cb(msg.id) } },
+                    onInspectSceneImage = onInspectSceneImage?.let { cb -> { cb(msg) } }
                 )
             }
         }

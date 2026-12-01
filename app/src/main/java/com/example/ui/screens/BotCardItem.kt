@@ -287,7 +287,9 @@ fun BotCardItem(
     frostedBackdrop: ImageBitmap? = null,
     scrollSync: Int = 0,
     staggerIndex: Int = 0,
-    lastMessagePreview: String? = null
+    lastMessagePreview: String? = null,
+    branchCount: Int = 0,
+    onOpenBranchTree: ((BotEntity) -> Unit)? = null
 ) {
     val motionConfig = LocalCosmicMotionConfig.current
     val motionPolicy = LocalCosmicMotionPolicy.current
@@ -761,7 +763,44 @@ fun BotCardItem(
                         val hasDraft = remember(bot.id) {
                             com.example.util.ChatDraftStore.hasDraft(context, bot.id)
                         }
-                        if (hasDraft) {
+                        if (bot.parentBotId.isNotBlank()) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(BotCardPillShape)
+                                    .background(Color(0x66102E2A))
+                                    .border(BorderStroke(0.9.dp, Color(0xAA34D399)), BotCardPillShape)
+                                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                                    .testTag("bot_is_branch_badge_${bot.id}")
+                            ) {
+                                Text(
+                                    text = "🌿 Dal",
+                                    fontFamily = LiterarySerifFontFamily,
+                                    color = Color(0xFFD1FAE5),
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1
+                                )
+                            }
+                        } else if (branchCount > 0 && onOpenBranchTree != null) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(BotCardPillShape)
+                                    .background(Color(0x77102E2A))
+                                    .border(BorderStroke(0.95.dp, Color(0xCC34D399)), BotCardPillShape)
+                                    .clickable { onOpenBranchTree(bot) }
+                                    .padding(horizontal = 9.dp, vertical = 4.dp)
+                                    .testTag("bot_branches_pill_${bot.id}")
+                            ) {
+                                Text(
+                                    text = "🌿 +$branchCount dal",
+                                    fontFamily = LiterarySerifFontFamily,
+                                    color = Color(0xFFD1FAE5),
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1
+                                )
+                            }
+                        } else if (hasDraft) {
                             BotCardGlassTagPill(
                                 icon = Icons.Default.Edit,
                                 label = "Taslak"

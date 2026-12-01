@@ -287,9 +287,10 @@ val MIGRATION_27_28 = object : Migration(27, 28) {
         LorebookEntity::class,
         LorebookEntryEntity::class,
         BotLorebookLinkEntity::class,
-        TurnRollbackSnapshotEntity::class
+        TurnRollbackSnapshotEntity::class,
+        MessageVersionEntity::class
     ],
-    version = 50,
+    version = 51,
     exportSchema = true
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -323,6 +324,7 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun milestoneDao(): MilestoneDao
     abstract fun lorebookDao(): LorebookDao
     abstract fun turnRollbackSnapshotDao(): TurnRollbackSnapshotDao
+    abstract fun messageVersionDao(): MessageVersionDao
 
     companion object {
         val MIGRATION_28_29 = object : Migration(28, 29) {
@@ -848,8 +850,50 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_50_51 = object : Migration(50, 51) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `messages` ADD COLUMN `activeVersionIndex` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `messages` ADD COLUMN `versionCount` INTEGER NOT NULL DEFAULT 1")
+                db.execSQL("ALTER TABLE `messages` ADD COLUMN `speakerBotId` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `messages` ADD COLUMN `speakerName` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `messages` ADD COLUMN `sceneImagePath` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `messages` ADD COLUMN `sceneImagePrompt` TEXT NOT NULL DEFAULT ''")
+
+                db.execSQL("ALTER TABLE `bots` ADD COLUMN `parentBotId` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `bots` ADD COLUMN `rootBotId` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `bots` ADD COLUMN `branchedFromMessageId` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `bots` ADD COLUMN `branchPointPreview` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `bots` ADD COLUMN `branchLabel` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `bots` ADD COLUMN `branchCreatedAt` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `bots` ADD COLUMN `activeGuestBotIdsJson` TEXT NOT NULL DEFAULT '[]'")
+
+                db.execSQL("ALTER TABLE `turn_rollback_snapshots` ADD COLUMN `preBaseAffectionDifficulty` REAL NOT NULL DEFAULT 1.0")
+
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `message_versions` (" +
+                        "`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                        "`messageId` TEXT NOT NULL, " +
+                        "`botId` TEXT NOT NULL, " +
+                        "`versionIndex` INTEGER NOT NULL, " +
+                        "`text` TEXT NOT NULL, " +
+                        "`provider` TEXT NOT NULL, " +
+                        "`createdAt` INTEGER NOT NULL, " +
+                        "`postEmotionStateJson` TEXT NOT NULL, " +
+                        "`postWorldAtmosphereJson` TEXT NOT NULL, " +
+                        "`postStoryDayCounter` INTEGER NOT NULL, " +
+                        "`postStoryCalendarDate` TEXT NOT NULL, " +
+                        "`postSceneTime` TEXT NOT NULL, " +
+                        "`postCastSnapshotJson` TEXT NOT NULL, " +
+                        "FOREIGN KEY(`messageId`) REFERENCES `messages`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE" +
+                        ")"
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_message_versions_messageId` ON `message_versions` (`messageId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_message_versions_botId` ON `message_versions` (`botId`)")
+            }
+        }
+
         /** Current Room schema version; kept in sync with `@Database(version = ...)`. */
-        const val CURRENT_SCHEMA_VERSION = 50
+        const val CURRENT_SCHEMA_VERSION = 51
 
         /** Bounded retention across all 7 diagnostic log tables so SQLite never grows unbounded. */
         val DIAGNOSTIC_LOG_TABLES = listOf(
@@ -975,7 +1019,8 @@ abstract class AppDatabase : RoomDatabase() {
             MIGRATION_46_47,
             MIGRATION_47_48,
             MIGRATION_48_49,
-            MIGRATION_49_50
+            MIGRATION_49_50,
+            MIGRATION_50_51
         )
 
         @Volatile

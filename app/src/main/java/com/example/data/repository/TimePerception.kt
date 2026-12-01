@@ -115,7 +115,7 @@ object TimePerceptionEngine {
     private val FUTURE_PROMISE_REGEX = Regex("""${WB_L}(yarın|yarin|haftaya|hafta\s*ya|gelecek\s+(?:ay|hafta|yıl|yil))$WB_R""")
     private val FORWARD_ANCHOR_REGEX = Regex("""${WB_L}(?:sonra|geçti|gecti|ardından|aradan)$WB_R""")
     private val RETROSPECTIVE_PAST_REGEX = Regex(
-        """${WB_L}(?:(?:$NUM_EXPR|yıllar|aylar|haftalar|günler)\s+(?:y[ıi]l|ay|hafta|g[üu]n)\s+önce|(?:yıllar|aylar|haftalar|günler)\s+önce|eskiden|geçmişte|hatırladı|anımsadı)$WB_R"""
+        """${WB_L}(?:(?:$NUM_EXPR|yıllar|yillar|aylar|haftalar|günler|gunler)\s+(?:y[ıi]l|ay|hafta|g[üu]n)\s+[öo]nce|(?:yıllar|yillar|aylar|haftalar|günler|gunler)\s+[öo]nce|ge[çc]en\s+(?:y[ıi]l|ay|hafta|sen[e])|[çc]ocukken|gen[çc]ken|eskiden|ge[çc]mi[şs]te|hat[ıi]rlad[ıi]|an[ıi]msad[ıi])$WB_R"""
     )
     private val EXPLICIT_FORWARD_SKIP_ANCHOR_REGEX = Regex("""${WB_L}(?:aradan|günler\s+sonra|haftalar\s+sonra|aylar\s+sonra|yıllar\s+sonra)$WB_R""")
     private val HOUR_MIN_REGEX = Regex(
@@ -249,41 +249,42 @@ object TimePerceptionEngine {
             }
         }
 
-        // --- 4. Gün atlamaları — Unicode kelime sınırlı ve ZORUNLU atlama fiili ---
-        // "Üç gün önce tanıştık", "İki hafta boyunca kalacağım", "Bir ay sürecek" gibi normal anlatım
-        // cümleleri ASLA sahte zaman atlaması tetiklemez!
+        // --- 4. Gün atlamaları — Unicode kelime sınırlı, ZORUNLU atlama fiili ve Flashback korumalı ---
+        // "Yıllar önce...", "Geçen yıl...", "Çocukken...", "Eskiden..." gibi geçmişe atıf yapan
+        // flashback anlatımları ASLA hikâye takvimini ileri sarmaz!
+        if (!isRetrospectiveFlashback) {
+            // Yıl
+            YEAR_JUMP_PATTERN.find(lower)?.let { m ->
+                val num = parseTurkishNumber(m.groupValues[1]) ?: return@let
+                if (num.exactValue <= 0.0) return@let
+                val days = clamp((num.exactValue * 365.0).roundToInt())
+                return StoryTimeJumpResult(daysToAdvance = days, newSceneTime = null)
+            }
 
-        // Yıl
-        YEAR_JUMP_PATTERN.find(lower)?.let { m ->
-            val num = parseTurkishNumber(m.groupValues[1]) ?: return@let
-            if (num.exactValue <= 0.0) return@let
-            val days = clamp((num.exactValue * 365.0).roundToInt())
-            return StoryTimeJumpResult(daysToAdvance = days, newSceneTime = null)
-        }
+            // Ay — kelime sınırı + zorunlu fiil
+            MONTH_JUMP_PATTERN.find(lower)?.let { m ->
+                val num = parseTurkishNumber(m.groupValues[1]) ?: return@let
+                if (num.exactValue <= 0.0) return@let
+                val days = clamp((num.exactValue * 30.0).roundToInt())
+                return StoryTimeJumpResult(daysToAdvance = days, newSceneTime = null)
+            }
 
-        // Ay — kelime sınırı + zorunlu fiil
-        MONTH_JUMP_PATTERN.find(lower)?.let { m ->
-            val num = parseTurkishNumber(m.groupValues[1]) ?: return@let
-            if (num.exactValue <= 0.0) return@let
-            val days = clamp((num.exactValue * 30.0).roundToInt())
-            return StoryTimeJumpResult(daysToAdvance = days, newSceneTime = null)
-        }
+            // Hafta — "bir buçuk hafta sonra" = round(1.5 * 7) = 11 gün
+            WEEK_JUMP_PATTERN.find(lower)?.let { m ->
+                val num = parseTurkishNumber(m.groupValues[1]) ?: return@let
+                if (num.exactValue <= 0.0) return@let
+                val days = clamp((num.exactValue * 7.0).roundToInt())
+                return StoryTimeJumpResult(daysToAdvance = days, newSceneTime = null)
+            }
 
-        // Hafta — "bir buçuk hafta sonra" = round(1.5 * 7) = 11 gün
-        WEEK_JUMP_PATTERN.find(lower)?.let { m ->
-            val num = parseTurkishNumber(m.groupValues[1]) ?: return@let
-            if (num.exactValue <= 0.0) return@let
-            val days = clamp((num.exactValue * 7.0).roundToInt())
-            return StoryTimeJumpResult(daysToAdvance = days, newSceneTime = null)
-        }
-
-        // Gün — zorunlu fiil
-        DAY_JUMP_PATTERN.find(lower)?.let { m ->
-            val num = parseTurkishNumber(m.groupValues[1]) ?: return@let
-            if (num.intValue <= 0) return@let
-            val days = clamp(num.intValue)
-            val scene = detectSceneFromContext(lower)
-            return StoryTimeJumpResult(daysToAdvance = days, newSceneTime = scene)
+            // Gün — zorunlu fiil
+            DAY_JUMP_PATTERN.find(lower)?.let { m ->
+                val num = parseTurkishNumber(m.groupValues[1]) ?: return@let
+                if (num.intValue <= 0) return@let
+                val days = clamp(num.intValue)
+                val scene = detectSceneFromContext(lower)
+                return StoryTimeJumpResult(daysToAdvance = days, newSceneTime = scene)
+            }
         }
 
         // Yalın süre ifadesi desteği (yalnızca tüm metin "<sayı> <birim>" ise, örn. story_time_skip.amount = "3 gün")

@@ -120,6 +120,12 @@ fun ChatScreen(
     var expandedMenuMessageId by remember(bot.id) { mutableStateOf<String?>(null) }
     var expandedUserMenuMessageId by remember(bot.id) { mutableStateOf<String?>(null) }
     var rewindTargetMessageId by remember(bot.id) { mutableStateOf<String?>(null) }
+    var branchTargetMessageId by remember(bot.id) { mutableStateOf<String?>(null) }
+    var showBranchTreeModal by remember(bot.id) { mutableStateOf(false) }
+    var showGuestBotPicker by remember(bot.id) { mutableStateOf(false) }
+    var showMemoryTimeline by remember(bot.id) { mutableStateOf(false) }
+    var inspectingSceneImageMessage by remember(bot.id) { mutableStateOf<MessageEntity?>(null) }
+    var timelineCheckpoints by remember(bot.id) { mutableStateOf<List<com.example.data.local.MemoryCheckpointEntity>>(emptyList()) }
     var reactionPickerMessageId by remember(bot.id) { mutableStateOf<String?>(null) }
     var showSearchBar by remember(bot.id) { mutableStateOf(false) }
     var localSearchQuery by remember(bot.id) { mutableStateOf("") }
@@ -138,7 +144,33 @@ fun ChatScreen(
     val activeMilestones by viewModel.activeMilestones.collectAsStateWithLifecycle()
     val memoryCommitNotice by viewModel.memoryCommitNotice.collectAsStateWithLifecycle()
     val pendingCastMember by viewModel.pendingCastMember.collectAsStateWithLifecycle()
+    val olderVersionPreviews by viewModel.olderVersionPreviews.collectAsStateWithLifecycle()
+    val branchFamily by viewModel.branchFamily.collectAsStateWithLifecycle()
+    val branchMessageCounts by viewModel.branchMessageCounts.collectAsStateWithLifecycle()
+    val generatingSceneImageIds by viewModel.generatingSceneImageIds.collectAsStateWithLifecycle()
+    val activeGuestBots by viewModel.activeGuestBots.collectAsStateWithLifecycle()
+    val tokenContextMetrics by viewModel.tokenContextMetrics.collectAsStateWithLifecycle()
+    val allUserBots by viewModel.botList.collectAsStateWithLifecycle()
+    val activeEventsFlow = remember(bot.id) { viewModel.getActiveEventsFlow(bot.id) }
+    val activeTimelineEvents by activeEventsFlow.collectAsStateWithLifecycle(initialValue = emptyList())
+    val guestBotsById = remember(allUserBots) { allUserBots.associateBy { it.id } }
     val reactionEmojis = remember { listOf("❤️", "😂", "😮", "😢", "👍", "🔥") }
+
+    LaunchedEffect(bot.id) {
+        viewModel.loadBranchFamilyForBot(bot.id)
+    }
+
+    LaunchedEffect(showMemoryTimeline, bot.id) {
+        if (showMemoryTimeline) {
+            timelineCheckpoints = try {
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    viewModel.repository.memoryCheckpointDao.getCheckpointsForBot(bot.id)
+                }
+            } catch (_: Exception) {
+                emptyList()
+            }
+        }
+    }
 
     // Sistem #18: Auto-dismiss milestone celebration after 4.5s
     LaunchedEffect(Unit) {
@@ -526,7 +558,16 @@ fun ChatScreen(
                             }
                         },
                         onOpenStarredSheet = { showStarredSheet = true },
-                        onStopSpeaking = onStopSpeaking
+                        onStopSpeaking = onStopSpeaking,
+                        branchFamilyCount = branchFamily.size,
+                        onOpenBranchTree = {
+                            viewModel.loadBranchFamilyForBot(bot.id)
+                            showBranchTreeModal = true
+                        },
+                        tokenMetrics = tokenContextMetrics,
+                        activeGuestCount = activeGuestBots.size,
+                        onOpenGuestPicker = { showGuestBotPicker = true },
+                        onOpenMemoryTimeline = { showMemoryTimeline = true }
                     )
                 },
                 bottomBar = {
@@ -633,6 +674,11 @@ fun ChatScreen(
                                     try { listState.animateScrollToItem(0) } catch (_: Exception) {}
                                 }
                             }
+                        },
+                        activeGuestBots = activeGuestBots,
+                        onTriggerCrossTalk = {
+                            isStickyToBottom = true
+                            viewModel.triggerCrossTalkTurn()
                         }
                     )
                 }
@@ -741,6 +787,29 @@ fun ChatScreen(
                                 expandedUserMenuMessageId = null
                                 onDeleteMessage(id)
                             },
+                            olderVersionPreviews = olderVersionPreviews,
+                            generatingSceneImageIds = generatingSceneImageIds,
+                            guestBotsById = guestBotsById,
+                            onSwitchMessageVersion = { msgId, targetIdx ->
+                                viewModel.switchMessageVersion(msgId, targetIdx)
+                            },
+                            onForkFromPreviewedVersion = { msgId ->
+                                viewModel.forkFromPreviewedVersion(msgId)
+                            },
+                            onDismissOlderVersionPreview = { msgId ->
+                                viewModel.dismissOlderVersionPreview(msgId)
+                            },
+                            onRequestBranchFromMessage = { msgId ->
+                                expandedMenuMessageId = null
+                                expandedUserMenuMessageId = null
+                                branchTargetMessageId = msgId
+                            },
+                            onGenerateSceneImage = { msgId ->
+                                viewModel.generateSceneImageForMessage(msgId, redraw = false)
+                            },
+                            onInspectSceneImage = { msg ->
+                                inspectingSceneImageMessage = msg
+                            },
                             modifier = Modifier.weight(1f)
                         )
                     }
@@ -840,8 +909,61 @@ fun ChatScreen(
         onDismissStarredSheet = { showStarredSheet = false },
         onJumpToMessage = jumpToMessageById,
         onSaveBotProfile = onSaveBotProfile,
-        onResetChat = onResetChat
+        onResetChat = onResetChat,
+        onOpenMemoryTimeline = { showMemoryTimeline = true },
+        branchTargetMessageId = branchTargetMessageId,
+        onDismissBranchDialog = { branchTargetMessageId = null },
+        onConfirmCreateBranch = { msgId, label ->
+            branchTargetMessageId = null
+            viewModel.forkConversationAtMessage(
+                targetMessageId = msgId,
+                customBranchLabel = label
+            )
+        },
+        showGuestBotPicker = showGuestBotPicker,
+        allUserBots = allUserBots,
+        activeGuestBots = activeGuestBots,
+        onDismissGuestBotPicker = { showGuestBotPicker = false },
+        onAddGuestBot = { guestId -> viewModel.addGuestBotToScene(guestId) },
+        onRemoveGuestBot = { guestId -> viewModel.removeGuestBotFromScene(guestId) },
+        inspectingSceneImageMessage = inspectingSceneImageMessage,
+        onDismissSceneImageInspect = { inspectingSceneImageMessage = null },
+        onSetSceneImageAsBg = { msgId -> viewModel.setSceneImageAsChatBackground(msgId) },
+        onRedrawSceneImage = { msgId -> viewModel.generateSceneImageForMessage(msgId, redraw = true) },
+        onRemoveSceneImage = { msgId -> viewModel.removeSceneImageForMessage(msgId) }
     )
+
+    if (showBranchTreeModal) {
+        ChatBranchTreeModal(
+            activeBotId = bot.id,
+            branchFamily = branchFamily.ifEmpty { listOf(bot) },
+            messageCounts = branchMessageCounts,
+            onDismiss = { showBranchTreeModal = false },
+            onSwitchBranch = { targetBotId ->
+                showBranchTreeModal = false
+                if (targetBotId != bot.id) {
+                    viewModel.openBot(targetBotId)
+                }
+            },
+            onRenameBranch = { targetId, newLabel ->
+                viewModel.renameBranch(targetId, newLabel)
+            },
+            onDeleteBranch = { targetId ->
+                viewModel.deleteBranch(targetId)
+            }
+        )
+    }
+
+    if (showMemoryTimeline) {
+        com.example.ui.components.MemoryTimelineModal(
+            botName = displayName,
+            events = activeTimelineEvents,
+            checkpoints = timelineCheckpoints,
+            milestones = activeMilestones,
+            childBranches = branchFamily.filter { it.parentBotId.isNotBlank() },
+            onDismiss = { showMemoryTimeline = false }
+        )
+    }
 
     if (showStoryStatsDialog) {
         com.example.ui.components.ChatStoryStatsDialog(

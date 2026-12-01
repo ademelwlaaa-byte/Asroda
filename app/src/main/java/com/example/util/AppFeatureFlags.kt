@@ -281,6 +281,24 @@ object AppFeatureFlags {
         val setter: (Boolean) -> Unit,
     )
 
+    fun flowForKey(key: String): StateFlow<Boolean>? = when (key) {
+        KEY_SSE_STREAMING -> sseStreaming
+        KEY_MEMORY_TIMELINE -> memoryTimeline
+        KEY_ROUTINE_NOTIF -> routineNotif
+        KEY_SCENE_IMAGE -> sceneImage
+        KEY_DYNAMIC_DIFFICULTY -> dynamicDifficulty
+        KEY_MULTI_BOT_SCENE -> multiBotScene
+        KEY_TOKEN_COUNTER -> tokenCounter
+        KEY_REFUSAL_AUTO_FALLBACK -> refusalAutoFallback
+        KEY_STRICT_API_TIMEOUT -> strictApiTimeout
+        KEY_TTS_READ_ACTIONS -> ttsReadActions
+        KEY_TTS_AUTO_READ_REPLIES -> ttsAutoReadReplies
+        KEY_TTS_EMOTIONAL_PROSODY -> ttsEmotionalProsody
+        KEY_REDUCE_MOTION -> reduceMotion
+        KEY_MICRO_AI_CAST_SENTIMENT -> microAiCastSentiment
+        else -> null
+    }
+
     fun allToggles(): List<ToggleSpec> = listOf(
         ToggleSpec(
             KEY_REFUSAL_AUTO_FALLBACK,
@@ -334,25 +352,25 @@ object AppFeatureFlags {
         ToggleSpec(KEY_SSE_STREAMING, "Gerçek Zamanlı Akış (SSE)",
             "Model yanıtlarını token token göster, daha hızlı hissettir.",
             getter = { isSseStreamingEnabled }, setter = ::setSseStreaming),
-        ToggleSpec(KEY_MEMORY_TIMELINE, "Hafıza Zaman Çizelgesi (Y4)",
-            "\"Şimdiye kadar neler oldu?\" ekranını etkinleştirir.",
+        ToggleSpec(KEY_MEMORY_TIMELINE, "Hafıza Zaman Çizelgesi",
+            "Anıları, bölüm özetlerini, dönüm noktalarını ve paralel dalları hikâye gününe göre kronolojik zaman çizelgesinde görüntüle.",
             getter = { isMemoryTimelineEnabled }, setter = ::setMemoryTimeline),
         ToggleSpec(KEY_ROUTINE_NOTIF, "Rutin Hatırlatıcıları",
             "Arka planda çalışan günlük rutin bildirimleri.",
             getter = { isRoutineNotifEnabled }, setter = { setRoutineNotif(it) }),
-        ToggleSpec(KEY_TOKEN_COUNTER, "Token Sayacı",
-            "Her sohbette harcanan token miktarını göster.",
+        ToggleSpec(KEY_TOKEN_COUNTER, "Canlı Token & Bağlam Sayacı",
+            "Sohbet üst çubuğunda aktif bağlam doluluğunu, sistem/hafıza/mesaj token dağılımını ve RAG rotasını anlık göster.",
             getter = { isTokenCounterEnabled }, setter = ::setTokenCounter),
         ToggleSpec(KEY_DYNAMIC_DIFFICULTY, "Dinamik Zorluk (Deneysel)",
-            "Konuşma kalıplarına göre sevgi/güven kazanım hızını otomatik kalibre et.",
+            "Konuşma kalıplarına göre sevgi/güven kazanım hızını otomatik kalibre et ve Duygu Panelinde canlı zorluk derecesini takip et.",
             isExperimental = true,
             getter = { isDynamicDifficultyEnabled }, setter = ::setDynamicDifficulty),
         ToggleSpec(KEY_SCENE_IMAGE, "Sahne Görseli Üretimi (Deneysel)",
-            "Sahne değişimlerinde Pollinations üzerinden arka plan görseli oluştur.",
+            "Mesajlarda 16:9 atmosferik sahne çizimleri üret (Pollinations HTTPS, yerel Micro-WebP önbellek) ve sohbet arka planı yap.",
             isExperimental = true,
             getter = { isSceneImageEnabled }, setter = ::setSceneImage),
         ToggleSpec(KEY_MULTI_BOT_SCENE, "Çoklu Bot Sahnesi (Deneysel)",
-            "İki botun birbirleriyle konuştuğu karşılaşma modunu etkinleştirir.",
+            "Sohbete kütüphanenden en fazla 2 konuk bot ekle, @BotAdı ile hedefle veya karakterleri kendi aralarında konuştur.",
             isExperimental = true,
             getter = { isMultiBotSceneEnabled }, setter = ::setMultiBotScene),
     )
