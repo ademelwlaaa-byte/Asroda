@@ -744,6 +744,19 @@ class CastMemberManager(
                             confidence = maxOf(sig.score + 15, 65).coerceAtMost(95),
                             pendingConfirmation = false
                         )
+                    } else if (sig.hasDirectDialogue) {
+                        // Sahnede doğrudan konuşan ancak tek geçişli sınırda karakter -> UI onay diyaloğuna (50..70) kuyruklanır
+                        botPending.remove(lower)
+                        handledNames.add(lower)
+                        ensureSideCharacterRegistered(
+                            botId = botId,
+                            rawCharacterName = name,
+                            role = resolvedRole,
+                            cueSentence = hit.cueSnippet.ifBlank { aiReplyText.take(200) },
+                            bot = bot,
+                            confidence = (sig.score + 20).coerceIn(50, 68),
+                            pendingConfirmation = true
+                        )
                     } else {
                         botPending[lower] = PendingCastMention(
                             canonicalName = name,

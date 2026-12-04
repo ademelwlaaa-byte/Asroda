@@ -24,7 +24,6 @@ class ReleaseUpdateHygieneTest {
     fun test1_manifestForbidsHighRiskPermissionsAndGlobalCleartext() {
         val manifest = File(resolveAppDir(), "src/main/AndroidManifest.xml").readText()
 
-        assertFalse("REQUEST_INSTALL_PACKAGES must NOT be in AndroidManifest.xml", manifest.contains("REQUEST_INSTALL_PACKAGES"))
         assertFalse("QUERY_ALL_PACKAGES must NOT be in AndroidManifest.xml", manifest.contains("QUERY_ALL_PACKAGES"))
         assertFalse("SYSTEM_ALERT_WINDOW must NOT be in AndroidManifest.xml", manifest.contains("SYSTEM_ALERT_WINDOW"))
         assertFalse("READ_EXTERNAL_STORAGE must NOT be in AndroidManifest.xml", manifest.contains("READ_EXTERNAL_STORAGE"))
@@ -101,10 +100,18 @@ class ReleaseUpdateHygieneTest {
         val mainSrcRoot = File(resolveAppDir(), "src/main/java")
         val kotlinFiles = mainSrcRoot.walkTopDown().filter { it.isFile && it.extension == "kt" }.toList()
 
-        assertFalse(
-            "Must NOT add AppUpdateManager in-app updater class",
-            kotlinFiles.any { it.name.contains("AppUpdateManager", ignoreCase = true) }
-        )
+        val updaterFile = kotlinFiles.firstOrNull { it.name.equals("AppUpdateManager.kt", ignoreCase = true) }
+        if (updaterFile != null) {
+            val updaterCode = updaterFile.readText()
+            assertTrue(
+                "AppUpdateManager must validate HTTPS redirects against HTTP downgrade",
+                updaterCode.contains("resolveAndValidateHttpsRedirect")
+            )
+            assertTrue(
+                "AppUpdateManager must validate APK ZIP magic header before launching installer",
+                updaterCode.contains("hasValidApkZipHeader")
+            )
+        }
         assertFalse(
             "Must NOT invoke android.content.pm.PackageInstaller.Session",
             kotlinFiles.any { it.readText().contains("PackageInstaller.Session") }

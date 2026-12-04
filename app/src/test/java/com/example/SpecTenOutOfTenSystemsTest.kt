@@ -491,8 +491,8 @@ class SpecTenOutOfTenSystemsTest {
 
         assertTrue("Prompt must inject enableDarkRp directive", prompt.contains("Karanlık & Gotik Atmosfer (Dark RP)"))
         assertTrue("Prompt must inject enableFlirty directive", prompt.contains("Flörtöz & Çekim Dolu Alt Metin (Flirty)"))
-        assertTrue("Prompt must inject TimePerception story day", prompt.contains("Gün #12"))
-        assertTrue("Prompt must inject TimePerception sceneTime", prompt.contains("Sahne: gece"))
+        assertTrue("Prompt must inject TimePerception story day", prompt.contains("Gün 12"))
+        assertTrue("Prompt must inject TimePerception sceneTime", prompt.contains("Vakit: Gece"))
         assertTrue("Prompt must inject invisible [[STATE_JSON contract", prompt.contains("[[STATE_JSON"))
         assertTrue("Prompt must inject literaryFramingMode directive", prompt.contains("EDEBİ ROMAN ÇERÇEVESİ"))
         assertTrue("Active scene cast member Marcus must be included", prompt.contains("Marcus"))

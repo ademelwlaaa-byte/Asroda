@@ -1685,7 +1685,9 @@ class EmotionAndTimeCoordinator(
                         botId = botId,
                         rawCharacterName = cleanCharName,
                         role = "Yan Karakter",
-                        cueSentence = rawResponse.take(200)
+                        cueSentence = rawResponse.take(200),
+                        confidence = 85,
+                        pendingConfirmation = false
                     )
 
                     val existingCharEntity = emotionDao.getEmotionForCharacter(botId, cleanCharName)

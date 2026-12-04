@@ -74,7 +74,8 @@ class V34Sprint1ImprovementsTest {
         )
         assertTrue("Sticky mode must stay true while bubble grows without user scroll", stickyAfterGrowth)
 
-        assertTrue(
+        // Phase 6 User-Controlled Reading Policy: streaming chunks never yank viewport downward
+        assertFalse(
             ChatScrollPolicy.shouldAutoScrollOnStreamChunk(
                 chunk = "Yeni paragraf akışı...",
                 isStickyToBottom = stickyAfterGrowth,

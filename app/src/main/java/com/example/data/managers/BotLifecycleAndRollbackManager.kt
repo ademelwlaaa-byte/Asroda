@@ -1894,15 +1894,12 @@ class BotLifecycleAndRollbackManager(
                 else -> bot.storyDayCounter
             }
 
-            val restoredCalDate = if (!bot.hasExplicitStoryDate) {
-                ""
-            } else {
-                when {
-                    targetVersion != null && targetVersion.postStoryCalendarDate.isNotBlank() -> targetVersion.postStoryCalendarDate
-                    nextSnapshot != null && nextSnapshot.preStoryCalendarDate.isNotBlank() -> nextSnapshot.preStoryCalendarDate
-                    latestEvent != null && latestEvent.storyCalendarDateStr.isNotBlank() -> latestEvent.storyCalendarDateStr
-                    else -> bot.storyCalendarDate
-                }
+            val restoredCalDate = when {
+                targetVersion != null && targetVersion.postStoryCalendarDate.isNotBlank() -> targetVersion.postStoryCalendarDate
+                nextSnapshot != null && nextSnapshot.preStoryCalendarDate.isNotBlank() -> nextSnapshot.preStoryCalendarDate
+                latestEvent != null && latestEvent.storyCalendarDateStr.isNotBlank() -> latestEvent.storyCalendarDateStr
+                targetMsgCount <= 1 -> if (bot.hasExplicitStoryDate) bot.storyCalendarDate else ""
+                else -> bot.storyCalendarDate
             }
 
             val restoredSceneTime = when {

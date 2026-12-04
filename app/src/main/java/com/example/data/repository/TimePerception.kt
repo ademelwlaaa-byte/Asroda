@@ -77,7 +77,7 @@ object TimePerceptionEngine {
         return when (lower) {
             "sabah", "gün doğumu", "gun dogumu", "şafak", "safak", "sabah erken",
             "sabahın ilk ışıkları", "sabahin ilk isiklari", "gün ağarırken", "gun agarirken",
-            "morning", "dawn" -> "sabah"
+            "sabaha karşı", "sabaha karsi", "morning", "dawn" -> "sabah"
 
             "öğle", "ogle", "öğlen", "oglen", "öğle vakti", "ogle vakti",
             "öğle saatleri", "öğle saatlerinde", "noon", "midday" -> "öğle"
@@ -91,7 +91,7 @@ object TimePerceptionEngine {
             "gece", "gece vakti", "gece geç saat", "gece gec saat", "night" -> "gece"
 
             "gece yarısı", "gece yarisi", "geceyarısı", "geceyarisi",
-            "sabaha karşı", "sabaha karsi", "midnight", "late night" -> "gece yarısı"
+            "midnight", "late night" -> "gece yarısı"
 
             else -> if (lower in VALID_SCENE_TIMES) lower else null
         }
@@ -390,7 +390,7 @@ object TimePerceptionEngine {
             val scene = when {
                 sceneWord.contains("öğleden sonra") || sceneWord.contains("ogleden sonra") || sceneWord.contains("ikindi") -> "öğleden sonra"
                 sceneWord.contains("öğle") || sceneWord.contains("oglen") -> "öğle"
-                sceneWord.contains("gece yarısı") || sceneWord.contains("sabaha karşı") -> "gece yarısı"
+                sceneWord.contains("gece yarısı") -> "gece yarısı"
                 sceneWord.contains("gece") -> "gece"
                 sceneWord.contains("sabah") || sceneWord.contains("ağarırken") -> "sabah"
                 else -> "akşam"

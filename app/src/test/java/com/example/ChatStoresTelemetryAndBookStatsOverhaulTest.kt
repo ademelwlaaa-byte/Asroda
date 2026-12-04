@@ -107,8 +107,9 @@ class ChatStoresTelemetryAndBookStatsOverhaulTest {
                 viewportEndPx = 1000
             )
         )
-        // Backward wall-clock jump (nowMs < lastScrollMs) must NOT freeze auto-scroll
-        assertTrue(
+        // Phase 6 User-Controlled Reading Policy: NEVER auto-scroll during token streaming
+        // (even on backward wall-clock jump nowMs < lastScrollMs)
+        assertFalse(
             ChatScrollPolicy.shouldAutoScrollOnStreamChunk(
                 chunk = "Merhaba",
                 isStickyToBottom = true,
