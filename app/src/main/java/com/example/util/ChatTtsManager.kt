@@ -140,10 +140,16 @@ class ChatTtsManager(context: Context) {
                     isInitialized = true
                     configureEngine()
                     flushPendingSpeakRequest()
+                } else {
+                    isInitialized = false
+                    pendingSpeakRequest = null
+                    ttsScope.launch { clearSpeakingState() }
                 }
             }
         } catch (_: Exception) {
             isInitialized = false
+            pendingSpeakRequest = null
+            ttsScope.launch { clearSpeakingState() }
         }
     }
 
@@ -491,6 +497,7 @@ class ChatTtsManager(context: Context) {
                 false
             }
         }
+        if (!file.exists() || file.length() == 0L) return false
         return withContext(Dispatchers.Main.immediate) {
             if (activeSessionId != sessionId) return@withContext false
             suspendCancellableCoroutine { cont ->

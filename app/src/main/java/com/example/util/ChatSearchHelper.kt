@@ -24,6 +24,7 @@ object ChatSearchHelper {
         val lower = text.lowercase(trLocale)
         val sb = StringBuilder(lower.length)
         for (ch in lower) {
+            if (ch == '\u0307') continue
             sb.append(
                 when (ch) {
                     'ç' -> 'c'
@@ -56,8 +57,8 @@ object ChatSearchHelper {
                 count++
                 idx = folded.indexOf(q, idx + q.length)
             }
-            val start = (firstIdx - 32).coerceAtLeast(0)
-            val end = (firstIdx + q.length + 48).coerceAtMost(visibleText.length)
+            val start = (firstIdx - 32).coerceIn(0, visibleText.length)
+            val end = (firstIdx + q.length + 48).coerceIn(start, visibleText.length)
             val prefix = if (start > 0) "…" else ""
             val suffix = if (end < visibleText.length) "…" else ""
             val snippet = prefix + visibleText.substring(start, end).replace(Regex("\\s+"), " ").trim() + suffix

@@ -58,6 +58,10 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
@@ -221,6 +225,9 @@ internal fun ChatHeaderTopBar(
                             style = HeaderInitialTextStyle
                         )
                     }
+                    val builtInAvatarRes = remember(bot.id, bot.aiName, bot.universeName, bot.scenario) {
+                        resolveBuiltInBotAvatarRes(bot)
+                    }
                     if (bot.avatarUrl.isNotBlank()) {
                         BotAvatarImage(
                             avatarUrl = bot.avatarUrl,
@@ -235,6 +242,20 @@ internal fun ChatHeaderTopBar(
                                     CircleShape
                                 ),
                             fallback = fallbackInitial
+                        )
+                    } else if (builtInAvatarRes != null) {
+                        androidx.compose.foundation.Image(
+                            painter = androidx.compose.ui.res.painterResource(id = builtInAvatarRes),
+                            contentDescription = headerTitle,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .size(headerW * (54f / 841f))
+                                .clip(CircleShape)
+                                .border(
+                                    1.35.dp,
+                                    emotionAuraColor.copy(alpha = (0.45f + 0.35f * safePulse).coerceIn(0f, 1f)),
+                                    CircleShape
+                                )
                         )
                     } else {
                         fallbackInitial()
@@ -283,16 +304,25 @@ internal fun ChatHeaderTopBar(
                         modifier = Modifier
                             .fillMaxHeight()
                             .weight(0.145f)
+                            .semantics {
+                                contentDescription = "Geri dön"
+                                role = Role.Button
+                            }
                             .clickable(
                                 interactionSource = remember { MutableInteractionSource() },
                                 indication = null,
                                 onClick = onBackClick
                             )
+                            .testTag("chat_header_back_button")
                     )
                     Box(
                         modifier = Modifier
                             .fillMaxHeight()
                             .weight(0.595f)
+                            .semantics {
+                                contentDescription = "$headerTitle profili ve duygular"
+                                role = Role.Button
+                            }
                             .clickable(
                                 interactionSource = remember { MutableInteractionSource() },
                                 indication = null,
@@ -304,6 +334,10 @@ internal fun ChatHeaderTopBar(
                         modifier = Modifier
                             .fillMaxHeight()
                             .weight(0.125f)
+                            .semantics {
+                                contentDescription = "Sohbette ara"
+                                role = Role.Button
+                            }
                             .clickable(
                                 interactionSource = remember { MutableInteractionSource() },
                                 indication = null,
@@ -315,6 +349,10 @@ internal fun ChatHeaderTopBar(
                         modifier = Modifier
                             .fillMaxHeight()
                             .weight(0.135f)
+                            .semantics {
+                                contentDescription = "Karakter ayarları"
+                                role = Role.Button
+                            }
                             .clickable(
                                 interactionSource = remember { MutableInteractionSource() },
                                 indication = null,
@@ -738,7 +776,7 @@ internal fun ChatSearchBarAndNavigation(
                         ) {
                             Box(
                                 modifier = Modifier
-                                    .size(34.dp)
+                                    .size(40.dp)
                                     .clip(CircleShape)
                                     .background(Color(0x664C1D95))
                                     .border(0.85.dp, Color(0xAAD8B4FE), CircleShape)
@@ -750,12 +788,12 @@ internal fun ChatSearchBarAndNavigation(
                                     imageVector = Icons.Default.KeyboardArrowUp,
                                     contentDescription = "Önceki eşleşme",
                                     tint = Color.White,
-                                    modifier = Modifier.size(18.dp)
+                                    modifier = Modifier.size(20.dp)
                                 )
                             }
                             Box(
                                 modifier = Modifier
-                                    .size(34.dp)
+                                    .size(40.dp)
                                     .clip(CircleShape)
                                     .background(Color(0x664C1D95))
                                     .border(0.85.dp, Color(0xAAD8B4FE), CircleShape)
@@ -767,7 +805,7 @@ internal fun ChatSearchBarAndNavigation(
                                     imageVector = Icons.Default.KeyboardArrowDown,
                                     contentDescription = "Sonraki eşleşme",
                                     tint = Color.White,
-                                    modifier = Modifier.size(18.dp)
+                                    modifier = Modifier.size(20.dp)
                                 )
                             }
                         }

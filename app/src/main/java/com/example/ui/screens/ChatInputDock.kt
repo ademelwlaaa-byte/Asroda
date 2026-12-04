@@ -38,6 +38,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -227,6 +228,7 @@ internal fun ChatBottomInputDock(
                     }
                 }
 
+                val haptic = androidx.compose.ui.platform.LocalHapticFeedback.current
                 Box(
                     modifier = Modifier
                         .offset(x = barW * (22f / 841f), y = barH * (16f / 138f))
@@ -235,8 +237,13 @@ internal fun ChatBottomInputDock(
                         .clickable(
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null,
-                            onClick = onTogglePlusToolkit
+                            onClickLabel = "RP ve sahne araçları",
+                            onClick = {
+                                haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.TextHandleMove)
+                                onTogglePlusToolkit()
+                            }
                         )
+                        .testTag("chat_plus_toolkit_button")
                 )
 
                 Box(
@@ -261,8 +268,11 @@ internal fun ChatBottomInputDock(
                             fontSize = 15.5.sp,
                             fontFamily = LiterarySerifFontFamily
                         ),
+                        keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
+                            capitalization = androidx.compose.ui.text.input.KeyboardCapitalization.Sentences
+                        ),
                         cursorBrush = SolidColor(Color(0xFFE9D5FF)),
-                        maxLines = 2,
+                        maxLines = 5,
                         modifier = Modifier
                             .fillMaxWidth()
                             .testTag("chat_input_field")
@@ -277,8 +287,10 @@ internal fun ChatBottomInputDock(
                         .clickable(
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null,
+                            onClickLabel = "Sohbet arka planı seç",
                             onClick = onOpenBackgroundPicker
                         )
+                        .testTag("chat_background_picker_button")
                 )
 
                 val canSendNow = !isSending && inputText.trim().isNotEmpty()
@@ -299,8 +311,10 @@ internal fun ChatBottomInputDock(
                         .clickable(
                             enabled = canSendNow || canStopNow,
                             interactionSource = sendInteraction,
-                            indication = null
+                            indication = null,
+                            onClickLabel = if (canStopNow) "Yanıtı durdur" else "Mesajı gönder"
                         ) {
+                            haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.TextHandleMove)
                             if (canStopNow) {
                                 onStopGeneration?.invoke()
                             } else {
@@ -409,9 +423,12 @@ internal fun ChatPlusToolkitDrawer(
                 )
             }
             toolSpecs.forEach { (label, tag, key) ->
+                val requiresIdleSend = key in setOf("continue", "deepen", "suggest", "dice", "timeskip", "describe", "inner")
+                val pillEnabled = !requiresIdleSend || !isSending
                 Box(
                     modifier = Modifier
                         .height(36.dp)
+                        .graphicsLayer { alpha = if (pillEnabled) 1f else 0.45f }
                         .morCamOuterGlow(cornerRadius = 18.dp, shadowAlpha = 0.28f, rimGlowAlpha = 0.26f, bottomFlareAlpha = 0.56f)
                         .clip(RoundedCornerShape(50))
                         .aetheriaBackdropBlur(rootSize, blurredBgBitmap, alpha = 0.65f)
@@ -427,7 +444,7 @@ internal fun ChatPlusToolkitDrawer(
                             RoundedCornerShape(50)
                         )
                         .morCamTopAndBottomSpecular(cornerRadius = 18.dp, topSheenAlpha = 0.24f, bottomFlareAlpha = 0.60f)
-                        .clickable {
+                        .clickable(enabled = pillEnabled) {
                             when (key) {
                                 "starred" -> {
                                     onDismiss()

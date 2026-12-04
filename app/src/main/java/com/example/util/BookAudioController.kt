@@ -337,10 +337,15 @@ object BookAudioController {
             if (afd != null) {
                 return afd.use { descriptor ->
                     val mp = MediaPlayer()
-                    mp.setAudioAttributes(attrs)
-                    mp.setDataSource(descriptor.fileDescriptor, descriptor.startOffset, descriptor.length)
-                    mp.prepare()
-                    mp
+                    try {
+                        mp.setAudioAttributes(attrs)
+                        mp.setDataSource(descriptor.fileDescriptor, descriptor.startOffset, descriptor.length)
+                        mp.prepare()
+                        mp
+                    } catch (e: Exception) {
+                        try { mp.release() } catch (_: Exception) {}
+                        throw e
+                    }
                 }
             }
         } catch (e: Exception) {
@@ -651,7 +656,7 @@ object BookAudioController {
             _isPlayingFlow.value = false
             fadeJob?.cancel()
             val startVol = currentVolume.coerceIn(0f, 1f)
-            if (startVol > 0.05f) resumeTargetVolume = startVol
+            if (startVol > 0.05f && !isVoiceDucked && !isSystemDucked) resumeTargetVolume = startVol
             if (fadeOutMs <= 0L || startVol <= 0.01f) {
                 try {
                     p.setVolume(0f, 0f)
@@ -718,12 +723,13 @@ object BookAudioController {
         val p = player ?: return
         try {
             try { onPlaybackStarted?.invoke() } catch (_: Exception) {}
+            appContext?.let { requestAudioFocus(it) }
             fadeJob?.cancel()
             currentVolume = 0f
             p.setVolume(0f, 0f)
             if (!p.isPlaying) p.start()
             _isPlayingFlow.value = true
-            val target = resumeTargetVolume.coerceIn(0.1f, 1.0f)
+            val target = effectiveActiveVolume().coerceIn(0.06f, 1.0f)
             if (fadeInMs <= 0L) {
                 currentVolume = target
                 p.setVolume(target, target)

@@ -206,6 +206,22 @@ object SystemPromptBuilder {
             sb.appendLine("\n[ZAMAN VE TAKVİM]: ${bot.storyCalendarDate} ${bot.sceneTime}".trim())
         }
 
+        if (input.lastMessageTimestamp > 0L) {
+            val realWorldGapMs = (System.currentTimeMillis() - input.lastMessageTimestamp).coerceAtLeast(0L)
+            val realWorldGapHours = realWorldGapMs / (1000L * 60L * 60L)
+            if (realWorldGapHours >= 12L) {
+                val gapLabel = if (realWorldGapHours >= 48L) {
+                    "${realWorldGapHours / 24L} gün"
+                } else {
+                    "$realWorldGapHours saat"
+                }
+                sb.appendLine(
+                    "\n[GERÇEK DÜNYA ARASI — HİKÂYE TAKVİMİNİ DEĞİŞTİRMEZ]: Kullanıcı sohbete gerçek hayatta $gapLabel sonra geri döndü. " +
+                        "Bu bilgi HİKÂYE GÜNÜNÜ, TAKVİMİNİ VEYA SAHNE VAKTİNİ ASLA DEĞİŞTİRMEZ; yalnızca sahneye uyuyorsa sıcak bir karşılama/özlem tonu verebilirsin."
+                )
+            }
+        }
+
         if (input.activeRoutineHint.isNotBlank()) {
             val dayLabel = input.activeRoutineDayName.ifBlank { "bugün" }
             sb.appendLine(
@@ -587,6 +603,7 @@ object SystemPromptBuilder {
         sb.appendLine("\n[GİZLİ DURUM BLOĞU — KULLANICIYA ASLA BAHSETME]:")
         if (input.compactMode) {
             val optionalFields = buildString {
+                append(",\"scene_time\":<opsiyonel>")
                 append(",\"skip\":<opsiyonel>")
                 if (hasActiveCast) append(",\"cast_emo\":<opsiyonel>")
                 if (hasPendingReapp) append(",\"reapp\":<opsiyonel>")
@@ -602,7 +619,8 @@ object SystemPromptBuilder {
                 "\"int\":<0-100>",
                 "\"aff\":<-10..+10>",
                 "\"trs\":<-10..+10>",
-                "\"skip\":<opsiyonel zaman atlama: aynı gün \"öğle\"|\"akşam\"|\"gece\", gün atladıysa tamsayı 1/3 veya \"ertesi sabah\"; atlama yoksa HİÇ yazma>"
+                "\"scene_time\":<opsiyonel vakit: \"sabah\"|\"öğle\"|\"öğleden sonra\"|\"akşam\"|\"gece\"|\"gece yarısı\"; değişmediyse yazma>",
+                "\"skip\":<opsiyonel gün/vakit atlama: tamsayı 1/3 veya \"ertesi sabah\"; atlama yoksa HİÇ yazma>"
             )
             if (hasActiveCast) {
                 schemaParts.add("\"cast_emo\":<opsiyonel [{\"n\":\"İsim\",\"d\":\"duygu\",\"v\":-8..+8}]>")

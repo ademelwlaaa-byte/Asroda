@@ -3,15 +3,20 @@ package com.example.util
 import android.content.Context
 import android.util.Log
 import com.example.data.api.RetrofitClient
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.ByteString
+import java.io.IOException
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.security.MessageDigest
@@ -235,6 +240,8 @@ object EdgeNeuralTtsClient {
         val audioBytes: ByteArray? = if (overrideFn != null) {
             try {
                 withTimeoutOrNull(timeoutMs) { overrideFn(voiceId, normalizedSsml) }
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (_: Exception) {
                 null
             }
@@ -268,6 +275,9 @@ object EdgeNeuralTtsClient {
                 enforceCacheLruLimit(cacheDir)
             }
             cachedFile
+        } catch (ce: CancellationException) {
+            try { tmp.delete() } catch (_: Exception) {}
+            throw ce
         } catch (e: Exception) {
             try { tmp.delete() } catch (_: Exception) {}
             Log.w(TAG, "Failed to persist TTS cache file: ${e.message}")
@@ -456,6 +466,7 @@ object EdgeNeuralTtsClient {
                 .build()
             val out = ByteArrayOutputStream(16_384)
             for (chunk in chunks) {
+                kotlin.coroutines.coroutineContext.ensureActive()
                 val encoded = java.net.URLEncoder.encode(chunk, "UTF-8")
                 val url = "https://translate.googleapis.com/translate_tts?ie=UTF-8&client=tw-ob&tl=$langCode&q=$encoded"
                 val req = Request.Builder()
@@ -463,12 +474,27 @@ object EdgeNeuralTtsClient {
                     .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
                     .header("Referer", "https://translate.google.com/")
                     .build()
-                httpClient.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) return@withContext null
-                    val bodyBytes = resp.body?.bytes() ?: return@withContext null
-                    if (bodyBytes.size < 128) return@withContext null
-                    out.write(bodyBytes)
-                }
+                val bodyBytes = suspendCancellableCoroutine<ByteArray?> { cont ->
+                    val call = httpClient.newCall(req)
+                    cont.invokeOnCancellation {
+                        try { call.cancel() } catch (_: Exception) {}
+                    }
+                    call.enqueue(object : Callback {
+                        override fun onFailure(call: Call, e: IOException) {
+                            if (cont.isActive) cont.resume(null)
+                        }
+                        override fun onResponse(call: Call, response: Response) {
+                            response.use { resp ->
+                                val bytes = if (resp.isSuccessful) {
+                                    try { resp.body?.bytes() } catch (_: Exception) { null }
+                                } else null
+                                if (cont.isActive) cont.resume(bytes)
+                            }
+                        }
+                    })
+                } ?: return@withContext null
+                if (bodyBytes.size < 128) return@withContext null
+                out.write(bodyBytes)
             }
             val finalBytes = out.toByteArray()
             if (finalBytes.size < 256) return@withContext null
@@ -489,6 +515,8 @@ object EdgeNeuralTtsClient {
                 throw t
             }
             if (targetFile.exists() && targetFile.length() > 256L) targetFile else null
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (t: Throwable) {
             Log.w(TAG, "Free HTTP neural TTS backup skipped: ${t.message}")
             null

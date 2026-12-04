@@ -1,13 +1,15 @@
 package com.example.util
 
 /**
- * Pure, deterministic scroll-following policy for [com.example.ui.screens.ChatScreen].
+ * Pure, deterministic scroll policy for [com.example.ui.screens.ChatScreen].
  *
- * Solves two real-world streaming UX issues:
- * 1. Tall multi-paragraph streaming bubbles stalling once their bottom grows >80 px past the
- *    viewport, or snapping back to the top of the bubble (`scrollToItem(lastIndex, 0)`).
- * 2. Auto-scroll fighting users who intentionally scrolled up to read earlier messages while
- *    a reply is still streaming or finishing.
+ * Phase 6 User-Controlled Reading Policy:
+ * 1. Sending a new message scrolls ONCE so the top of the new AI reply (and/or user turn above it)
+ *    is comfortably visible — allowing natural top-to-bottom reading as tokens stream in.
+ * 2. NEVER auto-scrolls during token streaming, upon streaming completion, on regenerate, on version
+ *    switching (`‹ 1 / N ›`), or when the keyboard opens.
+ * 3. Shows the floating Mor Cam scroll-to-bottom (`↓`) button whenever the viewport is not at the
+ *    true bottom (`canScrollForward && !isAtBottom`), and only scrolls to bottom on explicit tap.
  */
 object ChatScrollPolicy {
 
@@ -36,14 +38,30 @@ object ChatScrollPolicy {
     }
 
     /**
-     * Updates the sticky-bottom flag based on user scroll gesture vs. bottom proximity.
-     *
-     * - Sending a new message or tapping the scroll-to-bottom FAB always re-engages sticky mode.
-     * - Reaching the bottom naturally re-engages sticky mode.
-     * - Actively scrolling upward away from the bottom disengages sticky mode so the UI never
-     *   fights the user's finger.
-     * - When not actively scrolling (e.g., streaming text expanding the last bubble), sticky mode
-     *   is preserved even if the bubble temporarily overflows past the bottom tolerance.
+     * Returns true when the floating Mor Cam "scroll to bottom" (`↓`) button should be shown:
+     * any time there is unread content below the current viewport.
+     */
+    fun shouldShowScrollToBottomButton(
+        canScrollForward: Boolean,
+        isAtBottom: Boolean
+    ): Boolean = canScrollForward && !isAtBottom
+
+    /**
+     * Computes the LazyColumn index to align when a newly sent turn begins so the top of the
+     * new assistant reply is comfortably visible without chasing the bottom.
+     */
+    fun computeNewTurnTopScrollIndex(
+        hasLoadOlderHeader: Boolean,
+        messageIndexInVisible: Int,
+        totalLazyItems: Int
+    ): Int? {
+        if (totalLazyItems <= 0 || messageIndexInVisible < 0) return null
+        val rawIndex = messageIndexInVisible + if (hasLoadOlderHeader) 1 else 0
+        return rawIndex.coerceIn(0, totalLazyItems - 1)
+    }
+
+    /**
+     * Updates sticky-bottom tracking for manual FAB clicks and bottom proximity.
      */
     fun nextStickyState(
         currentSticky: Boolean,
@@ -77,7 +95,8 @@ object ChatScrollPolicy {
     }
 
     /**
-     * Determines whether an automatic scroll to bottom should fire when streaming chunks arrive.
+     * Phase 6 strict rule: NEVER auto-scroll during streaming chunks so users can read
+     * smoothly from the top of the response without fighting the viewport.
      */
     fun shouldAutoScrollOnStreamChunk(
         chunk: String?,
@@ -86,11 +105,5 @@ object ChatScrollPolicy {
         nowMs: Long,
         lastScrollMs: Long,
         throttleMs: Long = STREAM_SCROLL_THROTTLE_MS
-    ): Boolean {
-        if (chunk.isNullOrEmpty()) return false
-        if (!isStickyToBottom || isUserScrollInProgress) return false
-        if (nowMs < lastScrollMs) return true // Backward wall-clock adjustment must never freeze scrolling
-        val safeThrottle = throttleMs.coerceAtLeast(0L)
-        return (nowMs - lastScrollMs) >= safeThrottle
-    }
+    ): Boolean = false
 }

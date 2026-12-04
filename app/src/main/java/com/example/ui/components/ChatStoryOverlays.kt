@@ -235,7 +235,10 @@ internal fun ChatStoryStatsDialog(
         subtitle = "$displayName • Roman Özeti"
     ) {
         Column(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = 460.dp)
+                .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             statRows.forEach { (label, value) ->
@@ -388,17 +391,11 @@ internal fun ChatStoryBookmarksDialog(
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             if (latestMsg != null) {
-                OutlinedTextField(
+                MorCamGlassTextField(
                     value = bookmarkTitle,
                     onValueChange = { bookmarkTitle = it },
                     singleLine = true,
-                    placeholder = {
-                        Text(
-                            text = "Yer imi adı (örn. Kulede ihanet)",
-                            color = Color(0x99C4B5FD),
-                            fontSize = 12.sp
-                        )
-                    },
+                    placeholder = "Yer imi adı (örn. Kulede ihanet)",
                     modifier = Modifier.fillMaxWidth()
                 )
                 MorCamCapsuleButton(
@@ -448,17 +445,11 @@ internal fun ChatStoryBookmarksDialog(
                     modifier = Modifier.fillMaxWidth()
                 )
                 if (storyBookmarks.size >= 4) {
-                    OutlinedTextField(
+                    MorCamGlassTextField(
                         value = bookmarkSearch,
                         onValueChange = { bookmarkSearch = it },
                         singleLine = true,
-                        placeholder = {
-                            Text(
-                                text = "Yer imlerinde ara...",
-                                color = Color(0x99C4B5FD),
-                                fontSize = 11.5.sp
-                            )
-                        },
+                        placeholder = "Yer imlerinde ara...",
                         modifier = Modifier.fillMaxWidth()
                     )
                 }
@@ -513,9 +504,10 @@ internal fun ChatStoryBookmarksDialog(
                                 Text(
                                     text = "Sil",
                                     color = Color(0xFFFCA5A5),
-                                    fontSize = 11.sp,
+                                    fontSize = 11.5.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
                                         .clickable {
                                             onBookmarksChanged(
                                                 StoryBookmarkStore.removeBookmark(
@@ -525,7 +517,7 @@ internal fun ChatStoryBookmarksDialog(
                                                 )
                                             )
                                         }
-                                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                                        .padding(horizontal = 12.dp, vertical = 10.dp)
                                 )
                             }
                         }
@@ -740,18 +732,12 @@ internal fun ChatStoryDirectorDialog(
                     }
                 }
             }
-            OutlinedTextField(
+            MorCamGlassTextField(
                 value = directorRule,
                 onValueChange = { directorRule = it },
-                minLines = 2,
-                maxLines = 4,
-                placeholder = {
-                    Text(
-                        text = "Ör. Asla benim yerime konuşma, 3. şahıs edebi anlatım kullan...",
-                        color = Color(0x99C4B5FD),
-                        fontSize = 11.5.sp
-                    )
-                },
+                singleLine = false,
+                minHeight = 84.dp,
+                placeholder = "Ör. Asla benim yerime konuşma, 3. şahıs edebi anlatım kullan...",
                 modifier = Modifier.fillMaxWidth()
             )
             MorCamCapsuleButton(
@@ -845,18 +831,18 @@ internal fun ChatStoryDirectorDialog(
                 fontSize = 12.sp,
                 fontWeight = FontWeight.SemiBold
             )
-            OutlinedTextField(
+            MorCamGlassTextField(
                 value = newMacroLabel,
                 onValueChange = { newMacroLabel = it },
                 singleLine = true,
-                placeholder = { Text("Yeni makro adı (örn. Savunma)", color = Color(0x99C4B5FD), fontSize = 11.5.sp) },
+                placeholder = "Yeni makro adı (örn. Savunma)",
                 modifier = Modifier.fillMaxWidth()
             )
-            OutlinedTextField(
+            MorCamGlassTextField(
                 value = newMacroText,
                 onValueChange = { newMacroText = it },
                 singleLine = true,
-                placeholder = { Text("Makro metni (örn. *Kılıcını çekip bekler.*)", color = Color(0x99C4B5FD), fontSize = 11.5.sp) },
+                placeholder = "Makro metni (örn. *Kılıcını çekip bekler.*)",
                 modifier = Modifier.fillMaxWidth()
             )
             if (newMacroLabel.isNotBlank() && newMacroText.isNotBlank()) {
@@ -918,12 +904,14 @@ internal fun ChatStoryDirectorDialog(
                                 Text(
                                     text = "Sil",
                                     color = Color(0xFFFCA5A5),
-                                    fontSize = 10.5.sp,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
                                     modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
                                         .clickable {
                                             macros = com.example.util.RoleplayMacroStore.removeMacro(context, macro.id)
                                         }
-                                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                                        .padding(horizontal = 12.dp, vertical = 10.dp)
                                 )
                             }
                         }
@@ -962,21 +950,15 @@ internal fun ChatScratchpadDialog(
             modifier = Modifier.fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            OutlinedTextField(
+            MorCamGlassTextField(
                 value = noteText,
                 onValueChange = {
                     hasExplicitlySaved = false
                     noteText = it
                 },
-                minLines = 5,
-                maxLines = 10,
-                placeholder = {
-                    Text(
-                        text = "İpuçları, yan karakter adları, envanter veya planlarını buraya yaz...",
-                        color = Color(0x99C4B5FD),
-                        fontSize = 12.sp
-                    )
-                },
+                singleLine = false,
+                minHeight = 148.dp,
+                placeholder = "İpuçları, yan karakter adları, envanter veya planlarını buraya yaz...",
                 modifier = Modifier.fillMaxWidth()
             )
             Text(

@@ -186,6 +186,13 @@ object ProviderHealthTracker {
         retryAfterSeconds: Long? = null
     ): ProviderHealthState {
         val key = normalizeKey(providerKey)
+        if (key.isEmpty()) {
+            return ProviderHealthState(
+                providerKey = "",
+                lastFailureType = failureType,
+                lastErrorMessage = SecureApiKeyVault.redactSecrets(errorMessage).take(200)
+            )
+        }
         val safeRedactedError = SecureApiKeyVault.redactSecrets(errorMessage).take(200)
         val now = clockMs()
         val updated = states.compute(key) { _, prev ->

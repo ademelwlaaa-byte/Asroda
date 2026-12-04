@@ -303,24 +303,36 @@ object SseStreamParser {
             }
 
             val body = resp.body ?: throw IllegalStateException("SSE yanıt gövdesi boş.")
-            BufferedReader(body.charStream()).use { reader ->
-                var sawDone = false
-                try {
-                    parseSseReader(reader, format) { chunk ->
-                        if (chunk.errorMessage.isNotEmpty()) {
-                            val code = if (chunk.errorCode in 400..599) chunk.errorCode else 500
-                            throw SseHttpException(code, chunk.errorMessage)
-                        }
-                        if (chunk.isDone) sawDone = true
-                        emit(chunk)
-                    }
-                    if (!sawDone) {
-                        emit(StreamChunk(token = "", isDone = true))
-                    }
-                } catch (ce: kotlinx.coroutines.CancellationException) {
+            val cancelHandle = kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]?.invokeOnCompletion { cause ->
+                if (cause is kotlinx.coroutines.CancellationException) {
                     try { call.cancel() } catch (_: Throwable) {}
-                    throw ce
                 }
+            }
+            try {
+                BufferedReader(body.charStream()).use { reader ->
+                    var sawDone = false
+                    try {
+                        parseSseReader(reader, format) { chunk ->
+                            if (chunk.errorMessage.isNotEmpty()) {
+                                val code = if (chunk.errorCode in 400..599) chunk.errorCode else 500
+                                throw SseHttpException(code, chunk.errorMessage)
+                            }
+                            if (chunk.isDone) sawDone = true
+                            emit(chunk)
+                        }
+                        if (!sawDone) {
+                            emit(StreamChunk(token = "", isDone = true))
+                        }
+                    } catch (ce: kotlinx.coroutines.CancellationException) {
+                        try { call.cancel() } catch (_: Throwable) {}
+                        throw ce
+                    } catch (ioe: IOException) {
+                        kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                        throw ioe
+                    }
+                }
+            } finally {
+                cancelHandle?.dispose()
             }
         }
     }

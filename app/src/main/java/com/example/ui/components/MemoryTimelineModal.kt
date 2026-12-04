@@ -1,8 +1,10 @@
 package com.example.ui.components
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -26,12 +28,16 @@ import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.EmojiEvents
 import androidx.compose.material.icons.filled.HistoryEdu
+import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Timeline
+import androidx.compose.material.icons.filled.Update
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -51,6 +57,8 @@ import com.example.data.local.BotEntity
 import com.example.data.local.MemoryCheckpointEntity
 import com.example.data.local.MemoryEventEntity
 import com.example.data.local.MilestoneEntity
+import com.example.data.repository.TimePerceptionEngine
+import com.example.ui.theme.InterFontFamily
 import com.example.ui.theme.LiterarySerifFontFamily
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -204,11 +212,31 @@ fun MemoryTimelineModal(
     checkpoints: List<MemoryCheckpointEntity>,
     milestones: List<MilestoneEntity>,
     childBranches: List<BotEntity>,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    currentStoryDay: Long = 1L,
+    currentCalendarDate: String = "",
+    currentSceneTime: String = "",
+    isRecalibratingTimeline: Boolean = false,
+    recalibrationSummary: String? = null,
+    onRecalibrateTimeline: (() -> Unit)? = null
 ) {
     var selectedCategory by remember { mutableStateOf(TimelineEntryCategory.ALL) }
     var searchQuery by remember { mutableStateOf("") }
     val timeFormat = remember { SimpleDateFormat("dd MMM HH:mm", Locale.forLanguageTag("tr-TR")) }
+
+    val formattedCalendar = remember(currentCalendarDate) {
+        if (currentCalendarDate.isNotBlank()) TimePerceptionEngine.formatStoryCalendarDateTurkish(currentCalendarDate) else ""
+    }
+    val formattedSlot = remember(currentSceneTime) {
+        TimePerceptionEngine.prettySceneTime(currentSceneTime).ifBlank { "Belirtilmedi" }
+    }
+    val liveStoryTimeLabel = remember(currentStoryDay, formattedCalendar, formattedSlot) {
+        buildList {
+            add("Gün #${currentStoryDay.coerceAtLeast(1L)}")
+            if (formattedCalendar.isNotBlank()) add(formattedCalendar)
+            add("Vakit: $formattedSlot")
+        }.joinToString(" · ")
+    }
 
     val groups = remember(events, checkpoints, milestones, childBranches, selectedCategory, searchQuery) {
         MemoryTimelineBuilder.buildChronologicalGroups(
@@ -235,6 +263,147 @@ fun MemoryTimelineModal(
                 .testTag("memory_timeline_modal"),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
+            if (onRecalibrateTimeline != null) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(
+                            Brush.linearGradient(
+                                listOf(Color(0x99251048), Color(0x8815082C))
+                            )
+                        )
+                        .border(
+                            BorderStroke(1.dp, Brush.linearGradient(listOf(Color(0xCCDDD6FE), Color(0x77A855F7)))),
+                            RoundedCornerShape(18.dp)
+                        )
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Schedule,
+                                contentDescription = "Güncel Hikâye Zamanı",
+                                tint = Color(0xFFE9D5FF),
+                                modifier = Modifier.size(15.dp)
+                            )
+                            Text(
+                                text = liveStoryTimeLabel,
+                                fontFamily = InterFontFamily,
+                                color = Color(0xFFF5F3FF),
+                                fontSize = 11.8.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(Color(0x40FBBF24))
+                                .border(BorderStroke(0.75.dp, Color(0xAAFDE68A)), RoundedCornerShape(999.dp))
+                                .padding(horizontal = 7.dp, vertical = 2.dp)
+                        ) {
+                            Text(
+                                text = "YENİ SÜRÜM",
+                                fontFamily = InterFontFamily,
+                                color = Color(0xFFFEF3C7),
+                                fontSize = 9.2.sp,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = 0.5.sp
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .minimumInteractiveComponentSize()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(
+                                Brush.horizontalGradient(
+                                    if (isRecalibratingTimeline) {
+                                        listOf(Color(0x884C1D95), Color(0x886D28D9))
+                                    } else {
+                                        listOf(Color(0xDD7C3AED), Color(0xDD9333EA))
+                                    }
+                                )
+                            )
+                            .border(
+                                BorderStroke(0.95.dp, Color(0xCCF3E8FF)),
+                                RoundedCornerShape(14.dp)
+                            )
+                            .clickable(enabled = !isRecalibratingTimeline) { onRecalibrateTimeline() }
+                            .padding(horizontal = 12.dp, vertical = 10.dp)
+                            .testTag("recalibrate_timeline_button"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center
+                    ) {
+                        if (isRecalibratingTimeline) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(15.dp),
+                                strokeWidth = 2.dp,
+                                color = Color.White
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "Tüm Mesajlar Taranıyor...",
+                                fontFamily = InterFontFamily,
+                                color = Color.White,
+                                fontSize = 12.2.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Default.Update,
+                                contentDescription = "Zaman Çizelgesini Hizala",
+                                tint = Color.White,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(7.dp))
+                            Text(
+                                text = "Tüm Mesajlara Göre Zamanı Düzenle",
+                                fontFamily = InterFontFamily,
+                                color = Color.White,
+                                fontSize = 12.2.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+
+                    AnimatedVisibility(visible = !recalibrationSummary.isNullOrBlank()) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(11.dp))
+                                .background(Color(0x3310B981))
+                                .border(BorderStroke(0.8.dp, Color(0x8834D399)), RoundedCornerShape(11.dp))
+                                .padding(horizontal = 10.dp, vertical = 7.dp)
+                                .testTag("recalibrate_timeline_result_banner")
+                        ) {
+                            Text(
+                                text = recalibrationSummary.orEmpty(),
+                                fontFamily = InterFontFamily,
+                                color = Color(0xFFD1FAE5),
+                                fontSize = 11.2.sp,
+                                lineHeight = 15.5.sp
+                            )
+                        }
+                    }
+                }
+            }
+
             OutlinedTextField(
                 value = searchQuery,
                 onValueChange = { searchQuery = it },

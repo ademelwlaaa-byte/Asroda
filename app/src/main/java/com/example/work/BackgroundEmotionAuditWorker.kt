@@ -179,6 +179,8 @@ Bu veriler tutarlı mı? Büyük bir kayma veya gerçeklikten kopma var mı?
                 )
             )
 
+            // Re-check right before writing: never stomp over a chat the user opened while audit LLM was running
+            if (botId == EmochiRepository.activeBotId) return
             val bot = db.botDao().getBotById(botId) ?: return
             db.botDao().insertOrUpdate(
                 bot.copy(emotionState = finalState.toJson())

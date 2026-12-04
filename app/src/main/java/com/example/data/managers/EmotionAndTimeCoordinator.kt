@@ -100,11 +100,15 @@ class EmotionAndTimeCoordinator(
     internal val lastTriggerMessageIndexMap = ConcurrentHashMap<String, Int>()
     internal val lastNarrativeMilestoneMsgCountMap = ConcurrentHashMap<String, Int>()
     private val baselineResultCache = ConcurrentHashMap<String, BaselineEmotionEngine.BaselineAnalysisResult>()
+    private val sameSceneTurnCounterMap = ConcurrentHashMap<String, Int>()
+    private val layer1TimeUpdatedMap = ConcurrentHashMap<String, Boolean>()
 
     fun clearBotEmotionMaps(botId: String, clearToneAndTriggers: Boolean = true) {
         lastNarrativeMilestoneMsgCountMap.remove(botId)
         activeInSceneCastMap.remove(botId)
         lastUnlockedMilestoneMap.remove(botId)
+        sameSceneTurnCounterMap.remove(botId)
+        layer1TimeUpdatedMap.remove(botId)
         if (clearToneAndTriggers) {
             lastDetectedUserToneMap.remove(botId)
             lastTriggerMessageIndexMap.remove(botId)
@@ -116,6 +120,8 @@ class EmotionAndTimeCoordinator(
         lastUnlockedMilestoneMap.remove(botId)
         lastNarrativeMilestoneMsgCountMap.remove(botId)
         lastDetectedUserToneMap.remove(botId)
+        sameSceneTurnCounterMap.remove(botId)
+        layer1TimeUpdatedMap.remove(botId)
     }
 
     fun clearRewindEmotionMaps(botId: String) {
@@ -123,7 +129,22 @@ class EmotionAndTimeCoordinator(
         lastNarrativeMilestoneMsgCountMap.remove(botId)
         activeInSceneCastMap.remove(botId)
         lastUnlockedMilestoneMap.remove(botId)
+        sameSceneTurnCounterMap.remove(botId)
+        layer1TimeUpdatedMap.remove(botId)
     }
+
+    fun getTurnsSinceLastTimeChange(botId: String): Int =
+        sameSceneTurnCounterMap[botId] ?: 0
+
+    fun recordNoTimeChangeTurn(botId: String): Int =
+        sameSceneTurnCounterMap.merge(botId, 1, Int::plus) ?: 1
+
+    fun resetSameSceneTurnCounter(botId: String) {
+        sameSceneTurnCounterMap[botId] = 0
+    }
+
+    fun consumeLayer1TimeUpdateFlag(botId: String): Boolean =
+        layer1TimeUpdatedMap.remove(botId) == true
 
     fun consumeLastUnlockedMilestone(botId: String): MilestoneEntity? =
         lastUnlockedMilestoneMap.remove(botId)
@@ -307,26 +328,28 @@ class EmotionAndTimeCoordinator(
         )
 
         var cleaned = rawName.trim()
+        val cleanedLowerRoot = cleaned.lowercase(Locale.ROOT)
+        val cleanedLowerTr = cleaned.lowercase(trLocale)
         for (prefix in prefixes) {
-            if (cleaned.lowercase().startsWith(prefix)) {
+            if (cleanedLowerRoot.startsWith(prefix) || cleanedLowerTr.startsWith(prefix)) {
                 cleaned = cleaned.substring(prefix.length).trim()
                 break
             }
         }
 
-        val lowerCleaned = cleaned.lowercase().replace(Regex("\\s+"), " ")
+        val lowerCleaned = cleaned.lowercase(trLocale).replace("\u0307", "").replace(Regex("\\s+"), " ")
 
         for (kc in definedCharacters) {
             val kcNameClean = kc.name.trim()
-            val kcLower = kcNameClean.lowercase().replace(Regex("\\s+"), " ")
+            val kcLower = kcNameClean.lowercase(trLocale).replace("\u0307", "").replace(Regex("\\s+"), " ")
 
             if (lowerCleaned == kcLower || lowerCleaned.contains(kcLower) || kcLower.contains(lowerCleaned)) {
                 return kcNameClean
             }
         }
 
-        return cleaned.split(" ").joinToString(" ") { word ->
-            word.lowercase().replaceFirstChar { if (it.isLowerCase()) it.titlecase() else it.toString() }
+        return cleaned.split(" ").filter { it.isNotBlank() }.joinToString(" ") { word ->
+            word.lowercase(trLocale).replaceFirstChar { if (it.isLowerCase()) it.titlecase(trLocale) else it.toString() }
         }
     }
 
@@ -404,7 +427,7 @@ class EmotionAndTimeCoordinator(
     }
 
     fun calculateAffectionDifficultyMultiplier(aiName: String, personality: String, scenario: String): Double {
-        val combined = "$aiName $personality $scenario".lowercase()
+        val combined = "$aiName $personality $scenario".lowercase(trLocale).replace("\u0307", "")
         return when {
             combined.contains("patron") || combined.contains("boss") || combined.contains("yönetici") ||
             combined.contains("müdür") || combined.contains("ceo") || combined.contains("öğretmen") ||
@@ -468,18 +491,15 @@ class EmotionAndTimeCoordinator(
         val finalSceneTime = validatedScene ?: bot.sceneTime
         val updatedWorldStateJson = if (validatedScene != null) {
             val ws = WorldState.fromJson(bot.worldAtmosphere)
-            val prettyTimeOfDay = when (validatedScene) {
-                "sabah" -> "Sabah"
-                "öğle" -> "Öğle"
-                "akşam" -> "Akşam"
-                "gece" -> "Gece"
-                else -> ws.meso.timeOfDay
-            }
+            val prettyTimeOfDay = TimePerceptionEngine.prettySceneTime(validatedScene)
+                .ifBlank { ws.meso.timeOfDay }
             ws.copy(meso = ws.meso.copy(timeOfDay = prettyTimeOfDay)).toJson()
         } else {
             bot.worldAtmosphere
         }
 
+        val prevSceneNorm = TimePerceptionEngine.validateSceneTime(bot.sceneTime)
+        val sceneActuallyChanged = validatedScene != null && validatedScene != prevSceneNorm
         val updatedBot = bot.copy(
             storyCalendarDate = finalCalendarDate,
             storyDayCounter = newDayCounter,
@@ -490,6 +510,9 @@ class EmotionAndTimeCoordinator(
             updatedAt = System.currentTimeMillis()
         )
         botDao.insertOrUpdate(updatedBot)
+        if (safeDeltaDays > 0 || sceneActuallyChanged) {
+            sameSceneTurnCounterMap[botId] = 0
+        }
 
         if (safeDeltaDays > 0) {
             if (finalCalendarDate.isNotBlank()) {
@@ -521,12 +544,503 @@ class EmotionAndTimeCoordinator(
         )
     }
 
+    // ── Full-History Timeline Recalibration (New Version Migration Helper) ────
+
+    private data class MessageTimelinePoint(
+        val index: Int,
+        val messageId: String,
+        val timestamp: Long,
+        val role: String,
+        val storyDay: Long,
+        val sceneTime: String
+    )
+
+    private data class AiTimelineTransition(
+        val messageIndex: Int,
+        val storyDay: Long,
+        val sceneTime: String?
+    )
+
+    /**
+     * Tüm sohbet mesajlarını (mesaj #1'den son mesaja) kronolojik olarak tarayıp
+     * hikâye gününü (`storyDayCounter`), Türkçe takvim tarihini (`storyCalendarDate`),
+     * sahne vaktini (`sceneTime`), dünya atmosferi vaktini, karakter yaşını,
+     * `MemoryEventEntity` gün/tarih damgalarını ve aktif `MessageVersionEntity`
+     * kayıtlarını tek atomik işlemde doğru zamana hizalar.
+     *
+     * Katman 1 (Deterministik tam tarama) her zaman çalışır; çevrimiçi Utility AI
+     * mevcutsa Katman 2 doğrulamasıyla edebi geçişleri iyileştirir.
+     */
+    suspend fun recalibrateTimelineFromAllMessages(
+        botId: String
+    ): EmochiRepository.TimelineRecalibrationResult? = withContext(Dispatchers.IO) {
+        val bot = botDao.getBotById(botId) ?: return@withContext null
+        val allMessages = messageDao.getMessagesForBotList(botId)
+            .filter { it.status != "error" && it.text.isNotBlank() }
+            .sortedBy { it.timestamp }
+
+        val previousDay = bot.storyDayCounter.coerceAtLeast(1L)
+        val previousSceneTime = bot.sceneTime
+
+        // Day 1 takvim çapasını idempotent biçimde bul (butona iki kez basılırsa çift saymaz)
+        val memoryEventDao = db.memoryEventDao()
+        val messageVersionDao = db.messageVersionDao()
+        val existingEvents = try {
+            memoryEventDao.getActiveEvents(botId)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Exception) {
+            emptyList()
+        }
+
+        var day1CalendarDate = if (bot.hasExplicitStoryDate) {
+            val day1EventDate = existingEvents
+                .filter { it.storyDayIndex == 1L && TimePerceptionEngine.isValidIsoCalendarDate(it.storyCalendarDateStr) }
+                .minByOrNull { it.timestamp }
+                ?.storyCalendarDateStr
+                .orEmpty()
+            when {
+                day1EventDate.isNotBlank() -> day1EventDate
+                TimePerceptionEngine.isValidIsoCalendarDate(bot.storyCalendarDate) -> {
+                    val offset = (previousDay - 1L).coerceIn(0L, 3650L).toInt()
+                    TimePerceptionEngine.shiftIsoCalendarDate(bot.storyCalendarDate, -offset)
+                }
+                else -> ""
+            }
+        } else ""
+
+        // Başlangıç sahne vaktini senaryodan ve açılış mesajından çıkar
+        val scenarioOpeningText = buildString {
+            if (bot.scenario.isNotBlank()) appendLine(bot.scenario)
+            val firstMsg = allMessages.firstOrNull()
+            if (firstMsg != null) append(firstMsg.text)
+        }
+        val initialJump = TimePerceptionEngine.parseStoryTimeAdvance(
+            narrativeText = scenarioOpeningText,
+            currentSceneTime = "",
+            allowNarrativeFallback = true
+        )
+        var runningDay = 1L
+        var runningSceneTime = TimePerceptionEngine.validateSceneTime(initialJump.newSceneTime).orEmpty()
+
+        // ── PASS 1: Tüm mesajlar üzerinde kronolojik deterministik tarama ─────
+        val points = ArrayList<MessageTimelinePoint>(allMessages.size)
+        val deterministicTransitionIndices = mutableSetOf<Int>()
+        var lastUserText = ""
+
+        allMessages.forEachIndexed { idx, msg ->
+            val cleanText = com.example.util.ResponseSanitizer
+                .stripAllInternalProtocolBlocks(msg.text)
+                .trim()
+            val isOoc = UserSentimentAnalyzer.isPureOocMessage(cleanText)
+
+            if (msg.role == "user") {
+                if (!isOoc) {
+                    val validated = TimePerceptionEngine.parseStoryTimeAdvance(
+                        narrativeText = cleanText,
+                        currentSceneTime = runningSceneTime,
+                        userMessageText = cleanText,
+                        allowNarrativeFallback = true
+                    )
+                    if (validated.daysToAdvance > 0 || (validated.newSceneTime != null && validated.newSceneTime != runningSceneTime)) {
+                        runningDay += validated.daysToAdvance
+                        if (validated.newSceneTime != null) runningSceneTime = validated.newSceneTime
+                        deterministicTransitionIndices.add(idx)
+                    }
+                    lastUserText = cleanText
+                }
+            } else {
+                if (!isOoc) {
+                    val validated = TimePerceptionEngine.parseStoryTimeAdvance(
+                        narrativeText = cleanText,
+                        currentSceneTime = runningSceneTime,
+                        userMessageText = lastUserText,
+                        allowNarrativeFallback = true
+                    )
+                    if (validated.daysToAdvance > 0 || (validated.newSceneTime != null && validated.newSceneTime != runningSceneTime)) {
+                        runningDay += validated.daysToAdvance
+                        if (validated.newSceneTime != null) runningSceneTime = validated.newSceneTime
+                        deterministicTransitionIndices.add(idx)
+                    }
+                }
+            }
+
+            points.add(
+                MessageTimelinePoint(
+                    index = idx,
+                    messageId = msg.id,
+                    timestamp = msg.timestamp,
+                    role = msg.role,
+                    storyDay = runningDay,
+                    sceneTime = runningSceneTime
+                )
+            )
+        }
+
+        // ── PASS 2: Çevrimiçi Utility AI ile bağlamsal doğrulama & iyileştirme ─
+        var usedAi = false
+        var aiReason = ""
+        val finalPoints = points.toMutableList()
+
+        if (allMessages.isNotEmpty()) {
+            try {
+                val settings = getOrCreateSettings()
+                val digest = buildTimelineAuditDigest(
+                    bot = bot,
+                    messages = allMessages,
+                    points = points,
+                    transitionIndices = deterministicTransitionIndices,
+                    day1CalendarDate = day1CalendarDate
+                )
+                val sysPrompt = buildString {
+                    appendLine("Sen bir hikâye kronolojisi ve zaman çizelgesi denetçisisin.")
+                    appendLine("Sana verilen sohbet mesajlarını baştan sona kronolojik olarak incele ve gerçek hikâye zamanını çıkar.")
+                    appendLine("KRİTİK KURALLAR:")
+                    appendLine("1. Geçmiş anılar (flashback: 'geçen yıl', 'dün gece hatırladım', 'çocukken') ve gelecek planları ('yarın buluşalım', 'haftaya gideriz') zamanı ASLA ilerletmez.")
+                    appendLine("2. Sadece gerçekten yaşanan zaman geçişlerini (uyuyup uyanma, 'ertesi sabah', '3 gün sonra', sahne vakti değişimi) say.")
+                    appendLine("3. Sahne vakitleri yalnızca şu 6 değerden biri olabilir: \"sabah\", \"öğle\", \"öğleden sonra\", \"akşam\", \"gece\", \"gece yarısı\".")
+                    appendLine("4. story_day 1'den başlar ve asla geriye gitmez (monoton artan).")
+                    appendLine("5. Aynı sahnedeki sıradan sohbetlerde günü veya vakti gereksiz yere ilerletme.")
+                    appendLine("SADECE aşağıdaki geçerli JSON nesnesini döndür, başka açıklama ekleme:")
+                    append("""{"final_story_day":1,"final_scene_time":"akşam","start_calendar_date":"","day_transitions":[{"message_index":0,"story_day":1,"scene_time":"sabah"}],"reason":"Kısa Türkçe özet"}""")
+                }
+                val rawAi = callUtilityLlm(
+                    settings,
+                    sysPrompt,
+                    digest,
+                    botId,
+                    700,
+                    15_000L
+                )
+                val parsed = parseAiTimelineAuditResponse(
+                    rawResponse = rawAi,
+                    totalMessages = allMessages.size,
+                    allMessages = allMessages
+                )
+                if (parsed != null) {
+                    val (aiFinalDay, aiFinalScene, aiStartDate, transitions, reason) = parsed
+                    if (bot.hasExplicitStoryDate && day1CalendarDate.isBlank() && TimePerceptionEngine.isValidIsoCalendarDate(aiStartDate)) {
+                        day1CalendarDate = aiStartDate
+                    }
+                    // Geçişleri mesaj indekslerine kronolojik olarak uygula
+                    val sortedTransitions = transitions.sortedBy { it.messageIndex }
+                    var curDay = 1L
+                    var curScene = initialJump.newSceneTime?.let { TimePerceptionEngine.validateSceneTime(it) }.orEmpty()
+                    var transPtr = 0
+                    for (i in finalPoints.indices) {
+                        while (transPtr < sortedTransitions.size && sortedTransitions[transPtr].messageIndex <= i) {
+                            val tr = sortedTransitions[transPtr]
+                            if (tr.storyDay >= curDay) {
+                                curDay = tr.storyDay
+                            }
+                            if (!tr.sceneTime.isNullOrBlank()) {
+                                curScene = tr.sceneTime
+                            }
+                            transPtr++
+                        }
+                        finalPoints[i] = finalPoints[i].copy(
+                            storyDay = curDay,
+                            sceneTime = curScene
+                        )
+                    }
+                    // Son mesaj noktasını AI'ın doğruladığı final gün ve vakitle hizala
+                    val lastIdx = finalPoints.lastIndex
+                    if (lastIdx >= 0) {
+                        val safeFinalDay = aiFinalDay.coerceAtLeast(finalPoints[lastIdx].storyDay)
+                        val safeFinalScene = aiFinalScene.ifBlank { finalPoints[lastIdx].sceneTime }
+                        finalPoints[lastIdx] = finalPoints[lastIdx].copy(
+                            storyDay = safeFinalDay,
+                            sceneTime = safeFinalScene
+                        )
+                    }
+                    usedAi = true
+                    aiReason = reason
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Exception) {
+                // Çevrimdışı / zaman aşımı durumunda Pass 1 deterministik sonucu güvenle kullanılır
+            }
+        }
+
+        val finalDay = finalPoints.lastOrNull()?.storyDay?.coerceAtLeast(1L) ?: 1L
+        val finalSceneTime = finalPoints.lastOrNull()?.sceneTime
+            ?.let { TimePerceptionEngine.validateSceneTime(it) }
+            ?: TimePerceptionEngine.validateSceneTime(runningSceneTime)
+            ?: bot.sceneTime
+
+        val (computedFinalDate, _, computedAge) = TimePerceptionEngine.advanceCalendarDateAndCheckAge(
+            currentCalendarDateStr = if (bot.hasExplicitStoryDate) day1CalendarDate else "",
+            currentDayCounter = 1L,
+            elapsedDaysToAdd = (finalDay - 1L).coerceIn(0L, 3650L).toInt(),
+            birthDateStr = bot.birthDate,
+            initialAge = bot.initialAge
+        )
+        val finalCalDate = if (bot.hasExplicitStoryDate) computedFinalDate else ""
+
+        val updatedWorldStateJson = if (finalSceneTime.isNotBlank()) {
+            try {
+                val ws = WorldState.fromJson(bot.worldAtmosphere)
+                val prettySlot = TimePerceptionEngine.prettySceneTime(finalSceneTime).ifBlank { ws.meso.timeOfDay }
+                ws.copy(meso = ws.meso.copy(timeOfDay = prettySlot)).toJson()
+            } catch (_: Exception) {
+                bot.worldAtmosphere
+            }
+        } else {
+            bot.worldAtmosphere
+        }
+
+        var updatedEventCount = 0
+        val pointsByMessageId = finalPoints.associateBy { it.messageId }
+
+        val updatedBot = db.withTransaction {
+            val freshBot = botDao.getBotById(botId) ?: bot
+            val nextBot = freshBot.copy(
+                storyDayCounter = finalDay,
+                storyCalendarDate = finalCalDate,
+                sceneTime = finalSceneTime,
+                currentAge = computedAge,
+                worldAtmosphere = updatedWorldStateJson,
+                updatedAt = System.currentTimeMillis()
+            )
+            botDao.insertOrUpdate(nextBot)
+
+            // Tüm aktif MemoryEventEntity kayıtlarının gün/tarih damgasını yeni çizelgeye eşitle
+            if (finalPoints.isNotEmpty()) {
+                val eventsNow = memoryEventDao.getActiveEvents(botId)
+                for (ev in eventsNow) {
+                    val matchedPoint = finalPoints
+                        .lastOrNull { it.timestamp <= ev.timestamp }
+                        ?: finalPoints.minByOrNull { abs(it.timestamp - ev.timestamp) }
+                        ?: continue
+                    val targetDay = matchedPoint.storyDay.coerceAtLeast(1L)
+                    val targetDateStr = if (bot.hasExplicitStoryDate && day1CalendarDate.isNotBlank()) {
+                        TimePerceptionEngine.shiftIsoCalendarDate(
+                            day1CalendarDate,
+                            (targetDay - 1L).coerceIn(0L, 3650L).toInt()
+                        )
+                    } else ""
+                    if (ev.storyDayIndex != targetDay || ev.storyCalendarDateStr != targetDateStr) {
+                        memoryEventDao.updateEvent(
+                            ev.copy(
+                                storyDayIndex = targetDay,
+                                storyCalendarDateStr = targetDateStr
+                            )
+                        )
+                        updatedEventCount++
+                    }
+                }
+            }
+
+            // Aktif MessageVersionEntity kayıtlarının post-turn zaman alanlarını eşitle
+            try {
+                val allVersions = messageVersionDao.getAllVersionsForBot(botId)
+                for (ver in allVersions) {
+                    val pt = pointsByMessageId[ver.messageId] ?: continue
+                    val verDateStr = if (bot.hasExplicitStoryDate && day1CalendarDate.isNotBlank()) {
+                        TimePerceptionEngine.shiftIsoCalendarDate(
+                            day1CalendarDate,
+                            (pt.storyDay - 1L).coerceIn(0L, 3650L).toInt()
+                        )
+                    } else ""
+                    if (ver.postStoryDayCounter != pt.storyDay ||
+                        ver.postStoryCalendarDate != verDateStr ||
+                        ver.postSceneTime != pt.sceneTime
+                    ) {
+                        messageVersionDao.updateVersion(
+                            ver.copy(
+                                postStoryDayCounter = pt.storyDay,
+                                postStoryCalendarDate = verDateStr,
+                                postSceneTime = pt.sceneTime
+                            )
+                        )
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Exception) {}
+
+            nextBot
+        }
+
+        sameSceneTurnCounterMap[botId] = 0
+        layer1TimeUpdatedMap.remove(botId)
+
+        if (finalCalDate.isNotBlank()) {
+            try {
+                managers.castMemberManager.updateCastMembersAgeForBot(botId, finalCalDate)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Exception) {}
+        }
+
+        val finalReason = aiReason.ifBlank {
+            if (allMessages.isEmpty()) {
+                "Henüz mesaj olmadığı için hikâye Gün 1 başlangıç durumuna hizalandı."
+            } else {
+                "${allMessages.size} mesaj baştan sona tarandı ve zaman çizelgesi güncellendi."
+            }
+        }
+
+        EmochiRepository.TimelineRecalibrationResult(
+            updatedBot = updatedBot,
+            previousDay = previousDay,
+            newDay = finalDay,
+            previousSceneTime = previousSceneTime,
+            newSceneTime = finalSceneTime,
+            newCalendarDate = finalCalDate,
+            scannedMessageCount = allMessages.size,
+            updatedEventCount = updatedEventCount,
+            usedAi = usedAi,
+            reason = finalReason
+        )
+    }
+
+    private fun buildTimelineAuditDigest(
+        bot: BotEntity,
+        messages: List<com.example.data.local.MessageEntity>,
+        points: List<MessageTimelinePoint>,
+        transitionIndices: Set<Int>,
+        day1CalendarDate: String
+    ): String {
+        val selectedIndices = linkedSetOf<Int>()
+        val total = messages.size
+        // İlk 4 mesaj (açılış)
+        for (i in 0 until minOf(4, total)) selectedIndices.add(i)
+        // Deterministik geçiş veya zaman ipucu barındıran tüm mesajlar
+        val cueIndices = mutableListOf<Int>()
+        messages.forEachIndexed { idx, msg ->
+            if (idx in transitionIndices || TimePerceptionEngine.containsPotentialTimeCue(msg.text)) {
+                cueIndices.add(idx)
+            }
+        }
+        val maxCueSlots = 36
+        if (cueIndices.size <= maxCueSlots) {
+            selectedIndices.addAll(cueIndices)
+        } else {
+            val step = cueIndices.size.toDouble() / maxCueSlots.toDouble()
+            for (k in 0 until maxCueSlots) {
+                val pick = cueIndices[(k * step).toInt().coerceIn(0, cueIndices.lastIndex)]
+                selectedIndices.add(pick)
+            }
+        }
+        // Son 10 mesaj (güncel sahne)
+        for (i in maxOf(0, total - 10) until total) selectedIndices.add(i)
+
+        val sortedIdx = selectedIndices.sorted()
+        return buildString {
+            appendLine("[HİKÂYE ÖZET BİLGİSİ]")
+            appendLine("- Karakter/Evren: ${bot.universeName.ifBlank { bot.aiName }}")
+            if (bot.hasExplicitStoryDate && day1CalendarDate.isNotBlank()) {
+                appendLine("- Bilinen Gün 1 Başlangıç Tarihi: $day1CalendarDate")
+            }
+            if (bot.scenario.isNotBlank()) {
+                appendLine("- Senaryo Özeti: ${bot.scenario.replace("\n", " ").trim().take(280)}")
+            }
+            appendLine("- Toplam Mesaj Sayısı: $total")
+            appendLine("\n[KRONOLOJİK MESAJ KESİTLERİ]")
+            for (idx in sortedIdx) {
+                val msg = messages[idx]
+                val pt = points[idx]
+                val roleLabel = if (msg.role == "user") "KULLANICI" else "KARAKTER"
+                val snippet = com.example.util.ResponseSanitizer
+                    .stripAllInternalProtocolBlocks(msg.text)
+                    .replace(Regex("""\s+"""), " ")
+                    .trim()
+                    .take(240)
+                val slotInfo = TimePerceptionEngine.prettySceneTime(pt.sceneTime).ifBlank { "Belirsiz" }
+                appendLine("[M#$idx | $roleLabel | Tahmini: Gün ${pt.storyDay} / $slotInfo] $snippet")
+            }
+        }
+    }
+
+    private data class ParsedAiTimelineAudit(
+        val finalStoryDay: Long,
+        val finalSceneTime: String,
+        val startCalendarDate: String,
+        val transitions: List<AiTimelineTransition>,
+        val reason: String
+    )
+
+    private fun parseAiTimelineAuditResponse(
+        rawResponse: String,
+        totalMessages: Int,
+        allMessages: List<com.example.data.local.MessageEntity>
+    ): ParsedAiTimelineAudit? {
+        if (rawResponse.isBlank()) return null
+        val startIdx = rawResponse.indexOf('{')
+        val endIdx = rawResponse.lastIndexOf('}')
+        if (startIdx < 0 || endIdx <= startIdx) return null
+        val obj = try {
+            JSONObject(rawResponse.substring(startIdx, endIdx + 1))
+        } catch (_: Exception) {
+            return null
+        }
+
+        val rawFinalDay = obj.optLong("final_story_day", -1L)
+        if (rawFinalDay < 1L) return null
+
+        val allCombinedText = allMessages.joinToString(" ") { it.text.take(400) }
+        val maxAllowedDays = if (TimePerceptionEngine.hasExplicitLargeTimeUnit(allCombinedText)) 3650L else 60L
+        val safeFinalDay = rawFinalDay.coerceIn(1L, maxAllowedDays)
+
+        val rawFinalScene = obj.optString("final_scene_time", "").trim()
+        val safeFinalScene = TimePerceptionEngine.validateSceneTime(rawFinalScene).orEmpty()
+        val rawStartDate = obj.optString("start_calendar_date", "").trim()
+        val safeStartDate = if (TimePerceptionEngine.isValidIsoCalendarDate(rawStartDate)) rawStartDate else ""
+        val reason = obj.optString("reason", "").trim().take(180)
+
+        val transitions = mutableListOf<AiTimelineTransition>()
+        val arr = obj.optJSONArray("day_transitions")
+        if (arr != null) {
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                val msgIdx = item.optInt("message_index", -1)
+                if (msgIdx !in 0 until totalMessages) continue
+                val day = item.optLong("story_day", -1L)
+                if (day < 1L || day > safeFinalDay) continue
+                val scene = TimePerceptionEngine.validateSceneTime(item.optString("scene_time", ""))
+                transitions.add(
+                    AiTimelineTransition(
+                        messageIndex = msgIdx,
+                        storyDay = day,
+                        sceneTime = scene
+                    )
+                )
+            }
+        }
+
+        return ParsedAiTimelineAudit(
+            finalStoryDay = safeFinalDay,
+            finalSceneTime = safeFinalScene,
+            startCalendarDate = safeStartDate,
+            transitions = transitions,
+            reason = reason
+        )
+    }
+
     // ── Main Emotion Engine Turn Application ──────────────────────────────────
 
-    suspend fun parseAndApplyEmotionUpdates(botId: String, rawResponse: String, userAlreadyJumped: Boolean = false): String {
+    suspend fun parseAndApplyEmotionUpdates(
+        botId: String,
+        rawResponse: String,
+        userAlreadyJumped: Boolean = false,
+        latestUserMessageText: String = "",
+        deferNarrativeFallbackToUtilityAi: Boolean = false
+    ): String {
         val bot = botDao.getBotById(botId) ?: return EmochiRepository.cleanEmotionTags(rawResponse)
         val settings = getOrCreateSettings()
         val totalMsgCount = messageDao.getMessageCountForBot(botId)
+        val resolvedUserMsgText = latestUserMessageText.ifBlank {
+            try {
+                messageDao.getMessagesForBotList(botId).lastOrNull { it.role == "user" }?.text.orEmpty()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Exception) {
+                ""
+            }
+        }
+        layer1TimeUpdatedMap.remove(botId)
 
         val current = EmotionState.fromJson(bot.emotionState)
         val prevAffection = current.affection
@@ -705,10 +1219,19 @@ class EmotionAndTimeCoordinator(
                     } catch (ce: CancellationException) { throw ce } catch (_: Exception) {}
                 }
 
+                val rawSceneTime = if (jsonObj.has("scene_time") && !jsonObj.isNull("scene_time")) jsonObj.opt("scene_time") else null
+                val rawSkipDays = if (jsonObj.has("skip_days") && !jsonObj.isNull("skip_days")) jsonObj.opt("skip_days") else null
+                val rawSkipHours = if (jsonObj.has("skip_hours") && !jsonObj.isNull("skip_hours")) jsonObj.opt("skip_hours") else null
                 val hybridSkip = TimePerceptionEngine.parseHybridSkip(
                     rawSkipJson = rawSkip,
                     legacyStorySkipObj = storySkipObj,
-                    narrativeText = EmochiRepository.cleanEmotionTags(rawResponse)
+                    narrativeText = EmochiRepository.cleanEmotionTags(rawResponse),
+                    rawSceneTimeJson = rawSceneTime,
+                    currentSceneTime = bot.sceneTime,
+                    rawSkipDaysJson = rawSkipDays,
+                    rawSkipHoursJson = rawSkipHours,
+                    userMessageText = resolvedUserMsgText,
+                    allowNarrativeFallback = !deferNarrativeFallbackToUtilityAi
                 )
                 val effectiveDeltaDays = if (userAlreadyJumped) 0 else hybridSkip.daysToAdvance
                 if (effectiveDeltaDays > 0 || hybridSkip.newSceneTime != null) {
@@ -719,14 +1242,10 @@ class EmotionAndTimeCoordinator(
                         currentEmotionOverride = current
                     )
                     if (advanceRes != null) {
+                        layer1TimeUpdatedMap[botId] = true
                         if (advanceRes.newSceneTime != null) {
-                            val prettyTime = when (advanceRes.newSceneTime) {
-                                "sabah" -> "Sabah"
-                                "öğle" -> "Öğle"
-                                "akşam" -> "Akşam"
-                                "gece" -> "Gece"
-                                else -> parsedWorldState.meso.timeOfDay
-                            }
+                            val prettyTime = TimePerceptionEngine.prettySceneTime(advanceRes.newSceneTime)
+                                .ifBlank { parsedWorldState.meso.timeOfDay }
                             parsedWorldState = parsedWorldState.copy(
                                 meso = parsedWorldState.meso.copy(timeOfDay = prettyTime)
                             )
@@ -799,8 +1318,8 @@ class EmotionAndTimeCoordinator(
                 malformedOutputLogDao.insertLog(
                     MalformedOutputLogEntity(
                         botId = botId,
-                        provider = "llm7",
-                        model = "default",
+                        provider = settings.selectedProvider.ifBlank { "unknown" },
+                        model = EmochiRepository.getEffectiveModelForProvider(settings).ifBlank { "default" },
                         rawOutput = rawResponse.take(1000),
                         errorMessage = if (regexDeltaMatch != null) "JSON_SYNTAX_ERROR_RECOVERED_BY_REGEX" else "JSON_AND_REGEX_PARSING_FAILED",
                         timestamp = System.currentTimeMillis()
@@ -808,44 +1327,46 @@ class EmotionAndTimeCoordinator(
                 )
             } catch (ce: CancellationException) { throw ce } catch (_: Exception) {}
 
-            try {
-                val narrativeOnlySkip = TimePerceptionEngine.parseHybridSkip(
-                    rawSkipJson = null,
-                    legacyStorySkipObj = null,
-                    narrativeText = EmochiRepository.cleanEmotionTags(rawResponse)
-                )
-                val effectiveDeltaDays = if (userAlreadyJumped) 0 else narrativeOnlySkip.daysToAdvance
-                if (effectiveDeltaDays > 0 || narrativeOnlySkip.newSceneTime != null) {
-                    val advanceRes = advanceStoryTime(
-                        botId = botId,
-                        deltaDays = effectiveDeltaDays,
-                        newSceneTime = narrativeOnlySkip.newSceneTime,
-                        currentEmotionOverride = current
+            if (!deferNarrativeFallbackToUtilityAi) {
+                try {
+                    val narrativeOnlySkip = TimePerceptionEngine.parseHybridSkip(
+                        rawSkipJson = null,
+                        legacyStorySkipObj = null,
+                        narrativeText = EmochiRepository.cleanEmotionTags(rawResponse),
+                        rawSceneTimeJson = null,
+                        currentSceneTime = bot.sceneTime,
+                        userMessageText = resolvedUserMsgText,
+                        allowNarrativeFallback = true
                     )
-                    if (advanceRes != null) {
-                        if (advanceRes.newSceneTime != null) {
-                            val prettyTime = when (advanceRes.newSceneTime) {
-                                "sabah" -> "Sabah"
-                                "öğle" -> "Öğle"
-                                "akşam" -> "Akşam"
-                                "gece" -> "Gece"
-                                else -> parsedWorldState.meso.timeOfDay
+                    val effectiveDeltaDays = if (userAlreadyJumped) 0 else narrativeOnlySkip.daysToAdvance
+                    if (effectiveDeltaDays > 0 || narrativeOnlySkip.newSceneTime != null) {
+                        val advanceRes = advanceStoryTime(
+                            botId = botId,
+                            deltaDays = effectiveDeltaDays,
+                            newSceneTime = narrativeOnlySkip.newSceneTime,
+                            currentEmotionOverride = current
+                        )
+                        if (advanceRes != null) {
+                            layer1TimeUpdatedMap[botId] = true
+                            if (advanceRes.newSceneTime != null) {
+                                val prettyTime = TimePerceptionEngine.prettySceneTime(advanceRes.newSceneTime)
+                                    .ifBlank { parsedWorldState.meso.timeOfDay }
+                                parsedWorldState = parsedWorldState.copy(
+                                    meso = parsedWorldState.meso.copy(timeOfDay = prettyTime)
+                                )
                             }
-                            parsedWorldState = parsedWorldState.copy(
-                                meso = parsedWorldState.meso.copy(timeOfDay = prettyTime)
-                            )
-                        }
-                        if (advanceRes.decayResult != null) {
-                            naturalDecayAppliedThisTurn = true
-                            val decayed = advanceRes.decayResult.state
-                            rawPrimaryEmotions = decayed.primaryEmotions
-                            rawRelationshipAxes = decayed.relationshipAxes
+                            if (advanceRes.decayResult != null) {
+                                naturalDecayAppliedThisTurn = true
+                                val decayed = advanceRes.decayResult.state
+                                rawPrimaryEmotions = decayed.primaryEmotions
+                                rawRelationshipAxes = decayed.relationshipAxes
+                            }
                         }
                     }
-                }
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (_: Exception) {}
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Exception) {}
+            }
         }
 
         val personality = if (bot.baselineEmotionAnalysisJson.isNotBlank()) {
@@ -919,13 +1440,14 @@ class EmotionAndTimeCoordinator(
         }
 
         val regCount = getRegenerateCount(botId)
-        val sdfDate = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault())
+        val sdfDate = SimpleDateFormat("yyyy-MM-dd", Locale.US)
         val todayStr = sdfDate.format(Date())
         val currentDailyGain = if (current.lastGainResetDate == todayStr) current.dailyAffectionGain else 0
 
+        val romanticTextTr = "${bot.aiName} ${bot.aiPersonality} ${bot.scenario}".lowercase(trLocale).replace("\u0307", "")
         val isEstablishedRomantic = current.affection >= 60 ||
             listOf("eş", "eşim", "sevgili", "sevgilim", "aşık", "partner", "evli", "nişanlı", "koca", "karı", "gelin", "damat")
-                .any { term -> "${bot.aiName} ${bot.aiPersonality} ${bot.scenario}".lowercase().contains(term) }
+                .any { term -> romanticTextTr.contains(term) }
 
         val effectiveParsedDelta = if (parsedDelta > 8 && parsedWhy.isBlank() && parsedReason.isBlank()) {
             (parsedDelta * 0.5).toInt().coerceAtLeast(1)

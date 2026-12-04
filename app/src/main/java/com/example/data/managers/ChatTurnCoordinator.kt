@@ -625,7 +625,7 @@ class ChatTurnCoordinator(
         val effectiveModel = resolveEffectiveModelForProvider(settings)
         val (updatedBot, contextMessages) = prepareContextAndSummarizeIfNeeded(bot, messages, effectiveModel)
 
-        val castMembers = try { managers.castMemberManager.getCastMembersForBot(updatedBot.id) } catch (_: Exception) { emptyList() }
+        val castMembers = try { managers.castMemberManager.getCastMembersForBot(updatedBot.id) } catch (ce: CancellationException) { throw ce } catch (_: Exception) { emptyList() }
         val activeCastNames = (listOf(updatedBot.userCharName, updatedBot.aiName, updatedBot.universeName) +
             castMembers.map { it.name }).filter { it.isNotBlank() }.distinct()
         val modelContextWindow = getModelContextLimit(effectiveModel)
@@ -633,13 +633,13 @@ class ChatTurnCoordinator(
         if (messages.size % 5 == 0 || updatedBot.storyDayCounter > 1L) {
             try {
                 memoryVaultCoordinator.reapExpiredMemories(updatedBot.id, updatedBot.storyDayCounter, messages.size)
-            } catch (_: Exception) {}
+            } catch (ce: CancellationException) { throw ce } catch (_: Exception) {}
         }
         if (messages.size > 0 && messages.size % 12 == 0) {
             try {
                 memoryVaultCoordinator.consolidateAndCleanBotMemories(updatedBot.id)
                 managers.castMemberManager.auditAndCleanCastForBot(updatedBot.id)
-            } catch (_: Exception) {}
+            } catch (ce: CancellationException) { throw ce } catch (_: Exception) {}
         }
 
         val recentSceneText = contextMessages.takeLast(6).joinToString(" ") { it.text }
@@ -708,12 +708,14 @@ class ChatTurnCoordinator(
                         recentMessages = contextMessages.takeLast(12).map { it.text },
                         compactMode = modelContextWindow <= 32_768
                     )
+                } catch (ce: CancellationException) {
+                    throw ce
                 } catch (_: Exception) {
                     LorebookManager.SelectionResult(emptyList(), 0, "")
                 }
             }
             val starredDeferred = async {
-                try { getStarredMessages(updatedBot.id).takeLast(4) } catch (_: Exception) { emptyList() }
+                try { getStarredMessages(updatedBot.id).takeLast(4) } catch (ce: CancellationException) { throw ce } catch (_: Exception) { emptyList() }
             }
             val routineDeferred = async {
                 try {
@@ -723,13 +725,13 @@ class ChatTurnCoordinator(
                         storyDayCounter = updatedBot.storyDayCounter,
                         sceneTimeOfDay = updatedBot.sceneTime
                     )
-                } catch (_: Exception) { null }
+                } catch (ce: CancellationException) { throw ce } catch (_: Exception) { null }
             }
             val emotionsDeferred = async {
-                try { emotionDao.getEmotionsForBot(updatedBot.id) } catch (_: Exception) { emptyList() }
+                try { emotionDao.getEmotionsForBot(updatedBot.id) } catch (ce: CancellationException) { throw ce } catch (_: Exception) { emptyList() }
             }
             val milestonesDeferred = async {
-                try { db.milestoneDao().getRecentMilestonesForBot(updatedBot.id, limit = 3) } catch (_: Exception) { emptyList() }
+                try { db.milestoneDao().getRecentMilestonesForBot(updatedBot.id, limit = 3) } catch (ce: CancellationException) { throw ce } catch (_: Exception) { emptyList() }
             }
 
             Tuple7(
@@ -746,7 +748,7 @@ class ChatTurnCoordinator(
         if (ragBundle.facts.isNotEmpty()) {
             try {
                 memoryVaultCoordinator.reinforceRecalledFacts(updatedBot.id, ragBundle.facts, updatedBot.storyDayCounter)
-            } catch (_: Exception) {}
+            } catch (ce: CancellationException) { throw ce } catch (_: Exception) {}
         }
         if (ragBundle.fragments.isNotEmpty()) {
             try {
@@ -756,7 +758,7 @@ class ChatTurnCoordinator(
                     currentStoryDay = updatedBot.storyDayCounter,
                     currentMessageCount = messages.size
                 )
-            } catch (_: Exception) {}
+            } catch (ce: CancellationException) { throw ce } catch (_: Exception) {}
         }
 
         val activeRoutineHint = activeRoutine?.routineDescription?.trim().orEmpty()
@@ -779,7 +781,7 @@ class ChatTurnCoordinator(
                     effectiveBot = effectiveBot.copy(baseAffectionDifficulty = turnCalib.newDifficulty.toDouble())
                     try {
                         botDao.insertOrUpdate(effectiveBot)
-                    } catch (_: Exception) {}
+                    } catch (ce: CancellationException) { throw ce } catch (_: Exception) {}
                 }
             }
         }
@@ -791,7 +793,7 @@ class ChatTurnCoordinator(
                 currentStoryDay = effectiveBot.storyDayCounter,
                 regulationCapacity = effectiveBot.emotionalRegulationCapacity
             )
-        } catch (_: Exception) {}
+        } catch (ce: CancellationException) { throw ce } catch (_: Exception) {}
         val triggerEval = try {
             emotionAndTimeCoordinator.evaluateSensitiveTriggersLive(
                 bot = effectiveBot,
@@ -800,11 +802,15 @@ class ChatTurnCoordinator(
                 isOocMeta = sentimentResult.isOocMeta,
                 createReappraisal = true
             )
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (_: Exception) {
             EmochiRepository.SensitiveTriggerEvaluation()
         }
         val activePendingReappraisals = try {
             pendingReappraisalDao.getActivePendingReappraisals(effectiveBot.id)
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (_: Exception) {
             emptyList()
         }
@@ -820,7 +826,7 @@ class ChatTurnCoordinator(
             recentCheckpoints = ragBundle.checkpoints,
             castMembers = castMembers,
             starredAnchorMessages = starredAnchors,
-            lastMessageTimestamp = contextMessages.lastOrNull()?.timestamp ?: 0L,
+            lastMessageTimestamp = messages.dropLast(1).lastOrNull()?.timestamp ?: 0L,
             totalMessageCount = messages.size,
             recentSceneText = recentSceneText,
             activeRoutineHint = activeRoutineHint,
@@ -936,7 +942,9 @@ class ChatTurnCoordinator(
         try {
             emotionAndTimeCoordinator.parseAndApplyEmotionUpdates(
                 botId = botId,
-                rawResponse = response.text
+                rawResponse = response.text,
+                latestUserMessageText = latestUserText,
+                deferNarrativeFallbackToUtilityAi = true
             )
         } catch (ce: CancellationException) {
             throw ce
@@ -963,7 +971,8 @@ class ChatTurnCoordinator(
             throw ce
         } catch (_: Exception) {}
 
-        val cleanedText = EmochiRepository.cleanEmotionTags(response.text).ifBlank { response.text.trim() }
+        val cleanedText = EmochiRepository.cleanEmotionTags(response.text)
+            .ifBlank { com.example.util.ResponseSanitizer.stripAllInternalProtocolBlocks(response.text).trim() }
         return AiReplyResult(
             replyText = cleanedText,
             usedProvider = response.usedProvider,
@@ -1072,7 +1081,8 @@ class ChatTurnCoordinator(
         val settings = getOrCreateSettings()
         val effectiveModel = resolveEffectiveModelForProvider(settings)
         val sysPrompt = buildSystemPrompt(bot, settings, compactMode = true)
-        val toneInstruction = when (toneHint.trim().lowercase()) {
+        val trLocale = Locale.forLanguageTag("tr-TR")
+        val toneInstruction = when (toneHint.trim().lowercase(trLocale)) {
             "dramatic", "dramatik & gerilimli" -> "Ton: Dramatik, yüksek gerilimli ve atmosferik olsun."
             "warm", "sıcak & samimi"           -> "Ton: Sıcak, samimi, yakın ve doğal hissettirsin."
             "mysterious", "gizemli & yavaş"    -> "Ton: Gizemli, yavaş tempolu, merak uyandıran ve edebi olsun."

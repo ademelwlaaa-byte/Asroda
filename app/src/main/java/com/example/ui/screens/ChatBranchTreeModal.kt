@@ -51,6 +51,7 @@ import com.example.ui.theme.LiterarySerifFontFamily
 import com.example.ui.components.MorCamButtonVariant
 import com.example.ui.components.MorCamCapsuleButton
 import com.example.ui.components.MorCamDialogShell
+import com.example.ui.components.MorCamGlassTextField
 import com.example.ui.components.MorCamTokens
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -233,28 +234,28 @@ fun ChatBranchTreeModal(
                                                 renameDraft = branch.branchLabel.ifBlank { title }
                                             },
                                             modifier = Modifier
-                                                .size(32.dp)
+                                                .size(40.dp)
                                                 .testTag("branch_rename_${branch.id}")
                                         ) {
                                             Icon(
                                                 imageVector = Icons.Default.Edit,
                                                 contentDescription = "Dalı yeniden adlandır",
                                                 tint = Color(0xFFD8B4FE),
-                                                modifier = Modifier.size(15.dp)
+                                                modifier = Modifier.size(16.dp)
                                             )
                                         }
                                         if (branchFamily.size > 1) {
                                             IconButton(
                                                 onClick = { confirmingDeleteBot = branch },
                                                 modifier = Modifier
-                                                    .size(32.dp)
+                                                    .size(40.dp)
                                                     .testTag("branch_delete_${branch.id}")
                                             ) {
                                                 Icon(
                                                     imageVector = Icons.Default.DeleteOutline,
                                                     contentDescription = "Dalı sil",
                                                     tint = Color(0xFFFCA5A5),
-                                                    modifier = Modifier.size(15.dp)
+                                                    modifier = Modifier.size(16.dp)
                                                 )
                                             }
                                         }
@@ -325,20 +326,11 @@ fun ChatBranchTreeModal(
             icon = Icons.Default.Edit
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                OutlinedTextField(
+                MorCamGlassTextField(
                     value = renameDraft,
                     onValueChange = { renameDraft = it.take(60) },
+                    placeholder = "Örn: İtiraf etseydim ne olurdu?",
                     singleLine = true,
-                    label = { Text("Dal Adı") },
-                    placeholder = { Text("Örn: İtiraf etseydim ne olurdu?") },
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedTextColor = Color.White,
-                        unfocusedTextColor = Color.White,
-                        focusedBorderColor = Color(0xFFD8B4FE),
-                        unfocusedBorderColor = Color(0x66D8B4FE),
-                        focusedLabelColor = Color(0xFFE9D5FF),
-                        unfocusedLabelColor = Color(0xFFBBA4E6)
-                    ),
                     modifier = Modifier.fillMaxWidth()
                 )
                 Row(
@@ -356,9 +348,10 @@ fun ChatBranchTreeModal(
                         onClick = {
                             if (renameDraft.isNotBlank()) {
                                 onRenameBranch(target.id, renameDraft.trim())
+                                renamingBot = null
                             }
-                            renamingBot = null
                         },
+                        enabled = renameDraft.isNotBlank(),
                         variant = MorCamButtonVariant.Primary,
                         icon = Icons.Default.Check,
                         modifier = Modifier.weight(1f)

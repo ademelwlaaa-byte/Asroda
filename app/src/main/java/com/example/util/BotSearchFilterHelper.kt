@@ -12,6 +12,7 @@ object BotSearchFilterHelper {
         if (q.isEmpty()) return true
         return ChatSearchHelper.foldTurkish(bot.aiName).contains(q) ||
             ChatSearchHelper.foldTurkish(bot.universeName).contains(q) ||
+            ChatSearchHelper.foldTurkish(bot.branchLabel).contains(q) ||
             ChatSearchHelper.foldTurkish(bot.scenario).contains(q) ||
             ChatSearchHelper.foldTurkish(bot.aiPersonality).contains(q) ||
             ChatSearchHelper.foldTurkish(bot.writingStyle).contains(q)

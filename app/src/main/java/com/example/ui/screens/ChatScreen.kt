@@ -134,6 +134,7 @@ fun ChatScreen(
     val listState = rememberLazyListState()
     val coroutineScope = rememberCoroutineScope()
     val viewModel: EmochiViewModel = viewModel()
+    val haptic = androidx.compose.ui.platform.LocalHapticFeedback.current
 
     DisposableEffect(bot.id) {
         onDispose { viewModel.clearSearch() }
@@ -145,12 +146,15 @@ fun ChatScreen(
     val memoryCommitNotice by viewModel.memoryCommitNotice.collectAsStateWithLifecycle()
     val pendingCastMember by viewModel.pendingCastMember.collectAsStateWithLifecycle()
     val olderVersionPreviews by viewModel.olderVersionPreviews.collectAsStateWithLifecycle()
+    val isSwitchingVersion by viewModel.isSwitchingVersion.collectAsStateWithLifecycle()
     val branchFamily by viewModel.branchFamily.collectAsStateWithLifecycle()
     val branchMessageCounts by viewModel.branchMessageCounts.collectAsStateWithLifecycle()
     val generatingSceneImageIds by viewModel.generatingSceneImageIds.collectAsStateWithLifecycle()
     val activeGuestBots by viewModel.activeGuestBots.collectAsStateWithLifecycle()
     val tokenContextMetrics by viewModel.tokenContextMetrics.collectAsStateWithLifecycle()
     val allUserBots by viewModel.botList.collectAsStateWithLifecycle()
+    val isRecalibratingTimeline by viewModel.isRecalibratingTimeline.collectAsStateWithLifecycle()
+    var timelineRecalibrationSummary by remember(bot.id) { mutableStateOf<String?>(null) }
     val activeEventsFlow = remember(bot.id) { viewModel.getActiveEventsFlow(bot.id) }
     val activeTimelineEvents by activeEventsFlow.collectAsStateWithLifecycle(initialValue = emptyList())
     val guestBotsById = remember(allUserBots) { allUserBots.associateBy { it.id } }
@@ -187,8 +191,29 @@ fun ChatScreen(
         onDispose { onStopSpeaking() }
     }
 
+    val hasInlineChatOverlayOpen = showPlusToolkit ||
+        reactionPickerMessageId != null ||
+        expandedMenuMessageId != null ||
+        expandedUserMenuMessageId != null ||
+        editingMessageId != null ||
+        showSearchBar
+    androidx.activity.compose.BackHandler(enabled = hasInlineChatOverlayOpen) {
+        when {
+            showPlusToolkit -> showPlusToolkit = false
+            reactionPickerMessageId != null -> reactionPickerMessageId = null
+            expandedMenuMessageId != null -> expandedMenuMessageId = null
+            expandedUserMenuMessageId != null -> expandedUserMenuMessageId = null
+            editingMessageId != null -> editingMessageId = null
+            showSearchBar -> {
+                showSearchBar = false
+                localSearchQuery = ""
+                viewModel.clearSearch()
+            }
+        }
+    }
+
     val rawValidMessages = remember(messages) {
-        messages.filter { it.text.isNotBlank() && !it.id.contains("_ref_msg_") }
+        messages.filter { (it.text.isNotBlank() || it.status == "streaming") && !it.id.contains("_ref_msg_") }
     }
 
     // 20-message windowed pagination + auto-collapse for messages > 5 from bottom
@@ -345,10 +370,10 @@ fun ChatScreen(
         } catch (_: Exception) {}
     }
 
-    LaunchedEffect(isChatAtBottom, listState.isScrollInProgress, visibleMessageLimit, expandedOldMessageIds.size, pendingJumpMessageId, highlightedMessageId) {
-        if (isChatAtBottom && !listState.isScrollInProgress && pendingJumpMessageId == null && highlightedMessageId == null) {
+    LaunchedEffect(isChatAtBottom, listState.isScrollInProgress, visibleMessageLimit, expandedOldMessageIds.size, pendingJumpMessageId, highlightedMessageId, showSearchBar) {
+        if (isChatAtBottom && !listState.isScrollInProgress && pendingJumpMessageId == null && highlightedMessageId == null && !showSearchBar) {
             delay(180)
-            if (isChatAtBottom && !listState.isScrollInProgress && pendingJumpMessageId == null && highlightedMessageId == null) {
+            if (isChatAtBottom && !listState.isScrollInProgress && pendingJumpMessageId == null && highlightedMessageId == null && !showSearchBar) {
                 if (expandedOldMessageIds.isNotEmpty()) expandedOldMessageIds = emptySet()
                 if (visibleMessageLimit > chatPageSize) {
                     visibleMessageLimit = chatPageSize
@@ -372,28 +397,114 @@ fun ChatScreen(
         }
     }
 
-    LaunchedEffect(rawValidMessages.size, isSending) {
-        if (isStickyToBottom && !listState.isScrollInProgress) {
-            scrollToTrueBottom(animate = true)
+    // ── Phase 6: User-Controlled Reading & One-Shot Turn Top Scroll ──
+    // 1. Initial entry: align cleanly ONCE so the latest message top (if tall) or bottom (if short) is shown.
+    // 2. On user Send / Continue / Cross-Talk: scroll ONCE so the TOP of the new AI reply is visible.
+    // 3. NEVER auto-scroll during token streaming, on stream finish, on regenerate, or on version switch.
+    var hasDoneInitialEntryScroll by remember(bot.id) { mutableStateOf(false) }
+    var awaitingNewTurnTopScroll by remember(bot.id) { mutableStateOf(false) }
+    var sawSendingDuringAwait by remember(bot.id) { mutableStateOf(false) }
+    var preSendLastAssistantId by remember(bot.id) { mutableStateOf<String?>(null) }
+    var preSendLastUserId by remember(bot.id) { mutableStateOf<String?>(null) }
+    var didScrollToPendingUserMsg by remember(bot.id) { mutableStateOf(false) }
+
+    fun markAwaitingNewTurnScroll() {
+        preSendLastAssistantId = rawValidMessages.lastOrNull { it.role == "assistant" }?.id
+        preSendLastUserId = rawValidMessages.lastOrNull { it.role == "user" }?.id
+        didScrollToPendingUserMsg = false
+        sawSendingDuringAwait = false
+        awaitingNewTurnTopScroll = true
+    }
+
+    LaunchedEffect(bot.id, paginatedValidMessages.size) {
+        if (!hasDoneInitialEntryScroll && paginatedValidMessages.isNotEmpty()) {
+            val totalLazy = (if (hasLoadOlderHeader) 1 else 0) + paginatedValidMessages.size + if (isSending) 1 else 0
+            val lastMsgIdx = com.example.util.ChatScrollPolicy.computeNewTurnTopScrollIndex(
+                hasLoadOlderHeader = hasLoadOlderHeader,
+                messageIndexInVisible = paginatedValidMessages.lastIndex,
+                totalLazyItems = totalLazy
+            )
+            if (lastMsgIdx != null) {
+                try {
+                    listState.scrollToItem(lastMsgIdx)
+                    kotlinx.coroutines.yield()
+                    val layoutInfo = listState.layoutInfo
+                    val lastItem = layoutInfo.visibleItemsInfo.find { it.index == lastMsgIdx }
+                    val viewportHeight = (layoutInfo.viewportEndOffset - layoutInfo.afterContentPadding) -
+                        (layoutInfo.viewportStartOffset + layoutInfo.beforeContentPadding)
+                    // If the last message fits comfortably within the viewport, align bottom cleanly;
+                    // if it's taller than the viewport, stay at its TOP so reading starts naturally from line 1.
+                    if (lastItem != null && viewportHeight > 0 && lastItem.size <= viewportHeight) {
+                        scrollToTrueBottom(animate = false)
+                    }
+                } catch (_: Exception) {}
+            }
+            hasDoneInitialEntryScroll = true
         }
     }
 
-    // Throttled coroutine-only auto-scroll during streaming:
-    // follows tall multi-paragraph bubbles line-by-line at the bottom while strictly respecting upward user scrolling.
-    LaunchedEffect(bot.id, streamingTextFlow) {
-        var lastScrollMs = 0L
-        streamingTextFlow.collect { chunk ->
-            val nowMs = System.currentTimeMillis()
-            if (com.example.util.ChatScrollPolicy.shouldAutoScrollOnStreamChunk(
-                    chunk = chunk,
-                    isStickyToBottom = isStickyToBottom,
-                    isUserScrollInProgress = listState.isScrollInProgress,
-                    nowMs = nowMs,
-                    lastScrollMs = lastScrollMs
+    LaunchedEffect(paginatedValidMessages, awaitingNewTurnTopScroll, hasLoadOlderHeader, isSending) {
+        if (!awaitingNewTurnTopScroll || paginatedValidMessages.isEmpty()) return@LaunchedEffect
+        if (isSending) {
+            sawSendingDuringAwait = true
+        }
+        val totalLazy = (if (hasLoadOlderHeader) 1 else 0) + paginatedValidMessages.size + if (isSending) 1 else 0
+
+        // Check if the brand-new assistant reply bubble has mounted (streaming or complete)
+        val newestAiIdxInVisible = paginatedValidMessages.indexOfLast {
+            it.role == "assistant" && it.id != preSendLastAssistantId
+        }
+        if (newestAiIdxInVisible >= 0) {
+            val targetLazyIdx = com.example.util.ChatScrollPolicy.computeNewTurnTopScrollIndex(
+                hasLoadOlderHeader = hasLoadOlderHeader,
+                messageIndexInVisible = newestAiIdxInVisible,
+                totalLazyItems = totalLazy
+            )
+            if (targetLazyIdx != null && !listState.isScrollInProgress) {
+                try {
+                    listState.animateScrollToItem(targetLazyIdx)
+                } catch (ce: kotlinx.coroutines.CancellationException) {
+                    throw ce
+                } catch (_: Exception) {
+                    try { listState.scrollToItem(targetLazyIdx) } catch (_: Exception) {}
+                }
+            }
+            // One-shot complete: hand 100% scroll control back to the user for streaming & reading!
+            awaitingNewTurnTopScroll = false
+            sawSendingDuringAwait = false
+            didScrollToPendingUserMsg = false
+            return@LaunchedEffect
+        }
+
+        // If generation finished/failed/stopped without mounting a new AI bubble, clear the one-shot flag
+        if (sawSendingDuringAwait && !isSending) {
+            awaitingNewTurnTopScroll = false
+            sawSendingDuringAwait = false
+            didScrollToPendingUserMsg = false
+            return@LaunchedEffect
+        }
+
+        // Before the AI reply mounts, bring the newly sent user bubble into view once
+        if (!didScrollToPendingUserMsg) {
+            val newestUserIdxInVisible = paginatedValidMessages.indexOfLast {
+                it.role == "user" && it.id != preSendLastUserId
+            }
+            if (newestUserIdxInVisible >= 0) {
+                val targetLazyIdx = com.example.util.ChatScrollPolicy.computeNewTurnTopScrollIndex(
+                    hasLoadOlderHeader = hasLoadOlderHeader,
+                    messageIndexInVisible = newestUserIdxInVisible,
+                    totalLazyItems = totalLazy
                 )
-            ) {
-                lastScrollMs = nowMs
-                scrollToTrueBottom(animate = false)
+                if (targetLazyIdx != null && !listState.isScrollInProgress) {
+                    try {
+                        listState.animateScrollToItem(targetLazyIdx)
+                    } catch (ce: kotlinx.coroutines.CancellationException) {
+                        throw ce
+                    } catch (_: Exception) {
+                        try { listState.scrollToItem(targetLazyIdx) } catch (_: Exception) {}
+                    }
+                }
+                didScrollToPendingUserMsg = true
             }
         }
     }
@@ -574,7 +685,7 @@ fun ChatScreen(
                     ChatBottomInputDock(
                         inputText = inputText,
                         isSending = isSending,
-                        canEditLastMessage = !isSending && validMessages.isNotEmpty(),
+                        canEditLastMessage = !isSending && !isSwitchingVersion && validMessages.isNotEmpty(),
                         showPlusToolkit = showPlusToolkit,
                         sendBurstTrigger = sendBurstTrigger,
                         rootSize = rootSize,
@@ -585,12 +696,13 @@ fun ChatScreen(
                         onDismissPlusToolkit = { showPlusToolkit = false },
                         onOpenStarredSheet = { showStarredSheet = true },
                         onContinueScene = {
+                            markAwaitingNewTurnScroll()
                             if (onContinueScene != null) onContinueScene() else viewModel.continueStoryScene()
                         },
                         onSendMessage = { text ->
                             com.example.util.ChatDraftStore.clearDraft(context, bot.id)
                             com.example.util.StorySessionGoalStore.recordTurn(context)
-                            isStickyToBottom = true
+                            markAwaitingNewTurnScroll()
                             onSendMessage(text)
                         },
                         onEditLastMessage = {
@@ -677,7 +789,7 @@ fun ChatScreen(
                         },
                         activeGuestBots = activeGuestBots,
                         onTriggerCrossTalk = {
-                            isStickyToBottom = true
+                            markAwaitingNewTurnScroll()
                             viewModel.triggerCrossTalkTurn()
                         }
                     )
@@ -685,15 +797,6 @@ fun ChatScreen(
             ) { innerPadding ->
                 val topInsetPadding = innerPadding.calculateTopPadding()
                 val bottomInsetPadding = innerPadding.calculateBottomPadding()
-
-                LaunchedEffect(bottomInsetPadding, isImeVisible) {
-                    if (isImeVisible && isStickyToBottom) {
-                        val totalItems = (if (hasLoadOlderHeader) 1 else 0) + validMessages.size + if (isSending) 1 else 0
-                        if (totalItems > 0) {
-                            try { listState.scrollToItem(totalItems - 1) } catch (_: Exception) {}
-                        }
-                    }
-                }
 
                 Box(modifier = Modifier.fillMaxSize()) {
                     val baseDensity = androidx.compose.ui.platform.LocalDensity.current
@@ -726,6 +829,7 @@ fun ChatScreen(
                             activeHighlightQuery = if (showSearchBar) localSearchQuery else "",
                             copiedMsgId = copiedMsgId,
                             isSending = isSending,
+                            isSwitchingVersion = isSwitchingVersion,
                             emotionAuraColor = emotionAuraColor,
                             reactionEmojis = reactionEmojis,
                             rootSize = rootSize,
@@ -745,6 +849,7 @@ fun ChatScreen(
                             onSaveEdit = { id, text ->
                                 editingMessageId = null
                                 onEditMessage(id, text)
+                                android.widget.Toast.makeText(context, "Mesaj güncellendi", android.widget.Toast.LENGTH_SHORT).show()
                             },
                             onToggleUserMenu = { id ->
                                 expandedUserMenuMessageId = if (expandedUserMenuMessageId != id) id else null
@@ -766,6 +871,7 @@ fun ChatScreen(
                             onCopied = { copiedMsgId = it },
                             onContinueScene = {
                                 expandedUserMenuMessageId = null
+                                markAwaitingNewTurnScroll()
                                 if (onContinueScene != null) onContinueScene() else viewModel.continueStoryScene()
                             },
                             onRegenerate = onRegenerate,
@@ -778,6 +884,7 @@ fun ChatScreen(
                                 editingMessageId = msg.id
                                 editingText = msg.text
                                 expandedUserMenuMessageId = null
+                                expandedMenuMessageId = null
                             },
                             onRequestRewind = { id ->
                                 rewindTargetMessageId = id
@@ -785,7 +892,9 @@ fun ChatScreen(
                             },
                             onDeleteMessage = { id ->
                                 expandedUserMenuMessageId = null
+                                expandedMenuMessageId = null
                                 onDeleteMessage(id)
+                                android.widget.Toast.makeText(context, "Mesaj silindi", android.widget.Toast.LENGTH_SHORT).show()
                             },
                             olderVersionPreviews = olderVersionPreviews,
                             generatingSceneImageIds = generatingSceneImageIds,
@@ -795,6 +904,7 @@ fun ChatScreen(
                             },
                             onForkFromPreviewedVersion = { msgId ->
                                 viewModel.forkFromPreviewedVersion(msgId)
+                                android.widget.Toast.makeText(context, "Bu sürümden yeni sohbet dalı açıldı", android.widget.Toast.LENGTH_SHORT).show()
                             },
                             onDismissOlderVersionPreview = { msgId ->
                                 viewModel.dismissOlderVersionPreview(msgId)
@@ -817,12 +927,10 @@ fun ChatScreen(
 
                     val showScrollToBottom = remember {
                         derivedStateOf {
-                            if (!listState.canScrollForward) return@derivedStateOf false
-                            val layoutInfo = listState.layoutInfo
-                            val totalItems = layoutInfo.totalItemsCount
-                            if (totalItems == 0) return@derivedStateOf false
-                            val lastVisibleItem = layoutInfo.visibleItemsInfo.lastOrNull() ?: return@derivedStateOf false
-                            (totalItems - 1 - lastVisibleItem.index) >= 3
+                            com.example.util.ChatScrollPolicy.shouldShowScrollToBottomButton(
+                                canScrollForward = listState.canScrollForward,
+                                isAtBottom = isChatAtBottom
+                            )
                         }
                     }
 
@@ -915,9 +1023,13 @@ fun ChatScreen(
         onDismissBranchDialog = { branchTargetMessageId = null },
         onConfirmCreateBranch = { msgId, label ->
             branchTargetMessageId = null
+            haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.TextHandleMove)
             viewModel.forkConversationAtMessage(
                 targetMessageId = msgId,
-                customBranchLabel = label
+                customBranchLabel = label,
+                onBranchCreated = {
+                    android.widget.Toast.makeText(context, "Yeni sohbet dalı oluşturuldu", android.widget.Toast.LENGTH_SHORT).show()
+                }
             )
         },
         showGuestBotPicker = showGuestBotPicker,
@@ -961,7 +1073,42 @@ fun ChatScreen(
             checkpoints = timelineCheckpoints,
             milestones = activeMilestones,
             childBranches = branchFamily.filter { it.parentBotId.isNotBlank() },
-            onDismiss = { showMemoryTimeline = false }
+            onDismiss = {
+                showMemoryTimeline = false
+                timelineRecalibrationSummary = null
+            },
+            currentStoryDay = bot.storyDayCounter,
+            currentCalendarDate = if (bot.hasExplicitStoryDate) bot.storyCalendarDate else "",
+            currentSceneTime = bot.sceneTime,
+            isRecalibratingTimeline = isRecalibratingTimeline,
+            recalibrationSummary = timelineRecalibrationSummary,
+            onRecalibrateTimeline = {
+                haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.TextHandleMove)
+                viewModel.recalibrateTimelineFromAllMessages(bot.id) { res ->
+                    res.onSuccess { info ->
+                        val slotLabel = com.example.data.repository.TimePerceptionEngine
+                            .prettySceneTime(info.newSceneTime)
+                            .ifBlank { "Belirtilmedi" }
+                        val modeLabel = if (info.usedAi) "Hibrit AI" else "Yerel Tarama"
+                        val summary = "Gün ${info.previousDay} → Gün ${info.newDay} · $slotLabel · " +
+                            "${info.scannedMessageCount} mesaj tarandı" +
+                            (if (info.updatedEventCount > 0) " · ${info.updatedEventCount} anı güncellendi" else "") +
+                            " ($modeLabel)"
+                        timelineRecalibrationSummary = summary
+                        android.widget.Toast.makeText(
+                            context,
+                            "Zaman çizelgesi hizalandı: Gün ${info.newDay} · $slotLabel ✨",
+                            android.widget.Toast.LENGTH_SHORT
+                        ).show()
+                    }.onFailure { err ->
+                        android.widget.Toast.makeText(
+                            context,
+                            "Zaman çizelgesi düzenlenemedi: ${err.message}",
+                            android.widget.Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
+            }
         )
     }
 
@@ -1023,6 +1170,22 @@ fun ChatScreen(
             botId = bot.id,
             displayName = displayName,
             onDismiss = { showScratchpadDialog = false }
+        )
+    }
+
+    val activeEditingMsg = editingMessageId?.let { editId ->
+        rawValidMessages.firstOrNull { it.id == editId }
+    }
+    if (activeEditingMsg != null) {
+        ChatEditMessageModal(
+            initialText = editingText.ifBlank { activeEditingMsg.text },
+            isUserMessage = activeEditingMsg.role == "user",
+            onDismiss = { editingMessageId = null },
+            onSave = { updatedText ->
+                editingMessageId = null
+                onEditMessage(activeEditingMsg.id, updatedText)
+                android.widget.Toast.makeText(context, "Mesaj güncellendi", android.widget.Toast.LENGTH_SHORT).show()
+            }
         )
     }
 }

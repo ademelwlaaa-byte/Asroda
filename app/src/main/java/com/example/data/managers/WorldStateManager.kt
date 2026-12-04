@@ -191,7 +191,7 @@ class WorldStateManager(
                 "weekly" -> !routineDay.isNullOrBlank() &&
                     routineDay.equals(todayName, ignoreCase = true)
                 "morning" -> dayMatches && (normalizedScene.isBlank() || normalizedScene == "sabah")
-                "evening" -> dayMatches && (normalizedScene.isBlank() || normalizedScene == "akşam" || normalizedScene == "gece")
+                "evening" -> dayMatches && (normalizedScene.isBlank() || normalizedScene == "akşam" || normalizedScene == "gece" || normalizedScene == "gece yarısı")
                 "daily" -> dayMatches
                 else -> false
             }

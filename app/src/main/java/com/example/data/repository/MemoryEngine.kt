@@ -605,7 +605,7 @@ object LivingMemoryPolicy {
     const val LANDMARK_SALIENCE = 9
     const val MIN_MESSAGE_GAP_STANDARD = 4   // 2 full user+AI turns for salience 7..8
     const val MIN_MESSAGE_GAP_LANDMARK = 2   // 1 full user+AI turn for climax salience 9..10
-    const val MIN_REALTIME_COOLDOWN_MS = 35_000L
+    const val MIN_REALTIME_COOLDOWN_MS = 30_000L
     const val MAX_NEW_MEMORIES_PER_STORY_DAY = 6
 
     data class GateDecision(
@@ -647,7 +647,7 @@ object LivingMemoryPolicy {
         if (!isLandmark && latestEventTimestampMs > 0L && (nowMs - latestEventTimestampMs) < MIN_REALTIME_COOLDOWN_MS) {
             return GateDecision(
                 allowed = false,
-                reason = "Anı yazım hız sınırı aktif (35sn).",
+                reason = "Anı yazım hız sınırı aktif (30sn).",
                 allowEnrichExistingOnly = true
             )
         }
@@ -1334,14 +1334,14 @@ object MemoryEngine {
     /**
      * Decides whether an automatically extracted memory should go to the hidden L2 RAG table
      * (`memory_fragments`) instead of the user-visible L1 Neural Vault (`memory_facts`).
-     * - L1 Visible Neural Vault: `isUserExplicit == true` OR `tier == CORE` OR (`tier == ARC && importance >= 6`)
-     * - L2 Hidden Background RAG: `tier == EPHEMERAL` (`importance = 3..5`) or low-importance ARC
+     * - L1 Visible Neural Vault: `isUserExplicit == true` OR `tier == CORE` OR `importance >= 6`
+     * - L2 Hidden Background RAG: `importance in 3..5` (ephemeral/medium scene context)
      * - Importance <= 2 is discarded earlier by [isTrivialNoiseFact].
      */
     fun shouldRouteToHiddenRag(tier: MemoryTier, importance: Int, isUserExplicit: Boolean = false): Boolean {
         if (isUserExplicit) return false
         if (tier == MemoryTier.CORE) return false
-        if (tier == MemoryTier.ARC && importance >= 6) return false
+        if (importance >= 6) return false
         return true
     }
 
@@ -1528,23 +1528,34 @@ object MemoryEngine {
         aiReply: String,
         isOocMeta: Boolean = false
     ): Boolean {
+        if (isOocMeta) return false
         val trimmedUser = userText.trim()
         val trimmedAi = aiReply.trim()
-        if (trimmedUser.length < 8 && trimmedAi.length < 100) return false
-        if (isTrivialCasualMessage(trimmedUser) && trimmedAi.length < 240) return false
+
+        // Only skip pure short filler turns (<10 chars) when AI reply is also brief (<100 chars)
+        val isPureShortFiller = trimmedUser.length < 10 && (
+            trimmedUser.isBlank() ||
+                isTrivialCasualMessage(trimmedUser) ||
+                trimmedUser.lowercase(Locale.forLanguageTag("tr-TR")).trim('.', '!', '?', ',') in setOf(
+                    "tamam", "hıhı", "hihi", "ok", "okay", "devam", "devam et",
+                    "evet", "hayır", "hayir", "selam", "merhaba", "peki", "olur", "aynen"
+                )
+            )
+        if (isPureShortFiller && trimmedAi.length < 100) return false
+
+        // Rich AI story reply (>= 100 chars) always deserves memory/cast evaluation
+        if (trimmedAi.length >= 100) return true
 
         val combined = "$trimmedUser $trimmedAi"
         val lowerCombined = TurkishTextAnalyzer.normalize(combined)
         val lowerUser = TurkishTextAnalyzer.normalize(trimmedUser)
         val highSignalKeywords = listOf(
-            // Persistent identity, preference, social & plot signals (v2 spec)
             "soyad", "lakap", "yaşıyorum", "oturuyorum", "memleket", "doğum", "okul", "üniversite",
-            "takım", "meslek", "çalışıyorum", "seviyorum", "sevmiyorum", "nefret", "kahve", "çay",
+            "takım", "meslek", "çalışıyorum", "seviyorum", "sevmiyorum", "sevmem", "nefret", "kahve", "çay",
             "yemek", "evli", "nişanlı", "sevgili", "kardeş", "kuzen", "amca", "teyze", "hala",
             "dayı", "arkadaş", "düşman", "patron", "doktor", "komiser", "bina", "evim", "numara",
             "sır", "söz", "yemin", "yara", "güç", "yetenek", "plan", "görev", "hedef", "alerji",
             "fobi", "korku", "hayal",
-            // Emotional / narrative turning-point signals
             "itiraf", "söz ver", "ihanet", "yalan", "affet", "özür", "aşık", "korkuyorum",
             "travma", "geçmiş", "ailem", "annem", "babam", "adım", "ismim", "yaşım",
             "tehlike", "yaralan", "kurtar", "ölüm", "öldür", "sakla", "gizli",
@@ -1552,7 +1563,7 @@ object MemoryEngine {
             "unutma", "hatırla", "karar", "seçim", "anlaşma", "ittifak",
             "dosya", "kanıt", "anahtar", "ceket", "yağmurluk", "giy"
         )
-        if (trimmedUser.length >= 12 && highSignalKeywords.any {
+        if (trimmedUser.length >= 10 && highSignalKeywords.any {
                 TurkishTextAnalyzer.containsWordPrefix(lowerUser, it, SIGNIFICANCE_PREFIX_EXCEPTIONS) ||
                     lowerUser.contains(it)
             }
@@ -1566,11 +1577,7 @@ object MemoryEngine {
             return true
         }
 
-        // Substantive RP/chat turn (>= 22 chars user AND >= 120 chars AI)
-        if (trimmedUser.length >= 22 && trimmedAi.length >= 120) return true
-
-        // Non-OOC turn with a new proper noun or number/date
-        if (!isOocMeta && trimmedUser.length >= 12) {
+        if (trimmedUser.length >= 10) {
             val hasProperNoun = TurkishTextAnalyzer.extractProperNouns(trimmedUser).isNotEmpty() ||
                 trimmedUser.split(Regex("""\s+""")).drop(1).any { token ->
                     val base = token.substringBefore('\'').trim(',', '.', '!', '?', '"', '“', '”')
@@ -1581,6 +1588,108 @@ object MemoryEngine {
         }
 
         return false
+    }
+
+    data class LocalExtractedFact(
+        val subject: String,
+        val key: String,
+        val value: String,
+        val tier: MemoryTier = MemoryTier.CORE,
+        val importance: Int = 8
+    )
+
+    /**
+     * Yerel kural tabanlı acil yedek çıkarıcı (Faz 2.4).
+     * Utility AI başarısız olduğunda, zaman aşımına uğradığında veya boş döndüğünde
+     * kullanıcının açık kişisel beyanlarının kaybolmasını engeller.
+     */
+    fun extractLocalRuleBasedFacts(
+        userText: String,
+        userCharName: String
+    ): List<LocalExtractedFact> {
+        val clean = userText.trim()
+        if (clean.length < 6) return emptyList()
+        val subject = userCharName.trim().ifBlank { "Kullanıcı" }
+        val results = mutableListOf<LocalExtractedFact>()
+        val seenKeys = mutableSetOf<String>()
+
+        fun addUnique(key: String, value: String, tier: MemoryTier = MemoryTier.CORE, importance: Int = 8) {
+            val v = value.trim().trimEnd('.', ',', ';', '!', '?')
+            if (v.length < 2) return
+            val sig = "${key.lowercase(Locale.ROOT)}|${v.lowercase(Locale.ROOT)}"
+            if (seenKeys.add(sig)) {
+                results.add(LocalExtractedFact(subject = subject, key = key, value = v, tier = tier, importance = importance))
+            }
+        }
+
+        // 1. Ad / İsim
+        Regex(
+            """(?i)\b(?:benim\s+adım|adım|ismim)\s+([A-ZÇĞİÖŞÜa-zçğıöşü]{2,20}(?:\s+[A-ZÇĞİÖŞÜa-zçğıöşü]{2,20})?)"""
+        ).find(clean)?.let { m ->
+            val nameVal = m.groupValues[1].trim()
+            if (nameVal.lowercase(Locale.forLanguageTag("tr-TR")) !in setOf("ne", "nedir", "yok", "bu", "şu")) {
+                addUnique("Kimlik / Adı", "$subject'ın adı $nameVal.", MemoryTier.CORE, 9)
+            }
+        }
+
+        // 2. Soyadı
+        Regex(
+            """(?i)\b(?:soyadım|soyismim|soyadımın)\s+([A-ZÇĞİÖŞÜa-zçğıöşü]{2,24})"""
+        ).find(clean)?.let { m ->
+            val surname = m.groupValues[1].trim()
+            addUnique("Soyadı", "$subject'ın soyadı $surname.", MemoryTier.CORE, 9)
+        }
+
+        // 3. Yaş
+        Regex("""(?i)\b(?:yaşım\s+(\d{1,2})|(\d{1,2})\s+yaşındayım)\b""").find(clean)?.let { m ->
+            val age = m.groupValues[1].ifBlank { m.groupValues[2] }.toIntOrNull()
+            if (age != null && age in 5..120) {
+                addUnique("Yaşı", "$subject $age yaşında.", MemoryTier.CORE, 8)
+            }
+        }
+
+        // 4. Yaşadığı şehir / yer
+        Regex(
+            """(?i)\b([A-ZÇĞİÖŞÜa-zçğıöşü]{3,22})(?:'?(?:d[ae]|t[ae]))\s+(?:yaşıyorum|oturuyorum)\b"""
+        ).find(clean)?.let { m ->
+            val city = m.groupValues[1].trim()
+            if (city.lowercase(Locale.forLanguageTag("tr-TR")) !in setOf("burada", "orada", "evde", "nerede")) {
+                addUnique("Yaşadığı Yer", "$subject $city şehrinde yaşıyor.", MemoryTier.CORE, 8)
+            }
+        }
+
+        // 5. Alerji
+        Regex(
+            """(?i)([A-ZÇĞİÖŞÜa-zçğıöşü0-9\s-]{2,32}?)\s+alerjim\s+var\b"""
+        ).find(clean)?.let { m ->
+            val allergen = m.groupValues[1].trim().split(Regex("""[,.;!?]""")).last().trim()
+            if (allergen.length >= 2) {
+                addUnique("Alerjisi", "$subject'ın $allergen alerjisi var.", MemoryTier.CORE, 9)
+            }
+        }
+
+        // 6. Sevmediği / Nefret ettiği
+        Regex(
+            """(?i)([A-ZÇĞİÖŞÜa-zçğıöşü\s-]{2,28}?)\s+(?:hiç\s+)?(?:sevmem|sevmiyorum|nefret\s+ederim|nefret\s+ediyorum)\b"""
+        ).find(clean)?.let { m ->
+            val disliked = m.groupValues[1].trim().split(Regex("""[,.;!?]""")).last().trim()
+            if (disliked.length >= 3 && disliked.lowercase(Locale.forLanguageTag("tr-TR")) !in setOf("bunu", "onu", "seni", "hiç")) {
+                addUnique("Hoşlanmadığı", "$subject $disliked sevmiyor.", MemoryTier.ARC, 7)
+            }
+        }
+
+        // 7. Verilen Söz
+        Regex("""(?i)\bsöz\s+veriyorum\b([^.!?\n]{0,80})""").find(clean)?.let { m ->
+            val detail = m.groupValues[1].trim().trimStart(',', ':', '-')
+            val promiseVal = if (detail.length >= 4) {
+                "$subject söz verdi: $detail"
+            } else {
+                "$subject bu turda önemli bir söz verdi."
+            }
+            addUnique("Verilen Söz", promiseVal, MemoryTier.CORE, 9)
+        }
+
+        return results.take(4)
     }
 
     // ── Vector helpers: SINGLE source of truth (MemoryRetrievalManager & EmochiRepository delegate here) ──

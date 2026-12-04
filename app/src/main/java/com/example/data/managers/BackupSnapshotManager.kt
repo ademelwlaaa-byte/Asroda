@@ -30,6 +30,7 @@ import com.example.data.repository.mergePreservingExistingKeys
 import com.example.data.repository.sanitizedForBackup
 import com.example.util.SecureApiKeyVault
 import com.squareup.moshi.JsonAdapter
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -167,27 +168,29 @@ class BackupSnapshotManager(
 
         for (b in bots) {
             allMessages.addAll(messageDao.getMessagesForBotList(b.id))
-            try { allMessageVersions.addAll(messageVersionDao.getAllVersionsForBot(b.id)) } catch (e: Exception) { Log.w(TAG, "Backup export failed for messageVersions(${b.id}): ${e.message}") }
-            try { allFacts.addAll(memoryFactDao.getActiveFacts(b.id)) } catch (e: Exception) { Log.w(TAG, "Backup export failed for facts(${b.id}): ${e.message}") }
-            try { allEvents.addAll(memoryEventDao.getActiveEvents(b.id)) } catch (e: Exception) { Log.w(TAG, "Backup export failed for events(${b.id}): ${e.message}") }
-            try { allCheckpoints.addAll(memoryCheckpointDao.getCheckpointsForBot(b.id)) } catch (e: Exception) { Log.w(TAG, "Backup export failed for checkpoints(${b.id}): ${e.message}") }
-            try { allCast.addAll(castMemberDao.getCastMembersForBot(b.id)) } catch (e: Exception) { Log.w(TAG, "Backup export failed for cast(${b.id}): ${e.message}") }
-            try { allEmotions.addAll(emotionDao.getEmotionsForBot(b.id)) } catch (e: Exception) { Log.w(TAG, "Backup export failed for emotions(${b.id}): ${e.message}") }
-            try { allTriggers.addAll(sensitiveTriggerDao.getTriggersForBot(b.id)) } catch (e: Exception) { Log.w(TAG, "Backup export failed for triggers(${b.id}): ${e.message}") }
-            try { allRoutines.addAll(routineDao.getRoutinesForBot(b.id)) } catch (e: Exception) { Log.w(TAG, "Backup export failed for routines(${b.id}): ${e.message}") }
-            try { allRelations.addAll(entityRelationDao.getRelationsForBot(b.id)) } catch (e: Exception) { Log.w(TAG, "Backup export failed for relations(${b.id}): ${e.message}") }
-            try { allMilestones.addAll(milestoneDao.getMilestonesForBot(b.id)) } catch (e: Exception) { Log.w(TAG, "Backup export failed for milestones(${b.id}): ${e.message}") }
-            try { allPendingReappraisals.addAll(pendingReappraisalDao.getAllForBot(b.id)) } catch (e: Exception) { Log.w(TAG, "Backup export failed for reappraisals(${b.id}): ${e.message}") }
-            try { allArchivedMemories.addAll(archivedMemoryDao.getArchivesForBot(b.id)) } catch (e: Exception) { Log.w(TAG, "Backup export failed for archives(${b.id}): ${e.message}") }
-            try { allEntityRegistry.addAll(entityRegistryDao.getEntitiesForBot(b.id)) } catch (e: Exception) { Log.w(TAG, "Backup export failed for entityRegistry(${b.id}): ${e.message}") }
-            try { storyProgressDao.getProgressForBot(b.id)?.let { allStoryProgress.add(it) } } catch (e: Exception) { Log.w(TAG, "Backup export failed for storyProgress(${b.id}): ${e.message}") }
-            try { allEmotionHistory.addAll(emotionHistoryDao.getAllHistoryForBot(b.id)) } catch (e: Exception) { Log.w(TAG, "Backup export failed for emotionHistory(${b.id}): ${e.message}") }
-            try { allAffectionEvents.addAll(affectionEventDao.getEventsForBotList(b.id)) } catch (e: Exception) { Log.w(TAG, "Backup export failed for affectionEvents(${b.id}): ${e.message}") }
-            try { allMemoryFragments.addAll(memoryFragmentDao.getRecentFragments(b.id, 5000)) } catch (e: Exception) { Log.w(TAG, "Backup export failed for memoryFragments(${b.id}): ${e.message}") }
+            try { allMessageVersions.addAll(messageVersionDao.getAllVersionsForBot(b.id)) } catch (ce: CancellationException) { throw ce } catch (e: Exception) { Log.w(TAG, "Backup export failed for messageVersions(${b.id}): ${e.message}") }
+            try { allFacts.addAll(memoryFactDao.getActiveFacts(b.id)) } catch (ce: CancellationException) { throw ce } catch (e: Exception) { Log.w(TAG, "Backup export failed for facts(${b.id}): ${e.message}") }
+            try { allEvents.addAll(memoryEventDao.getActiveEvents(b.id)) } catch (ce: CancellationException) { throw ce } catch (e: Exception) { Log.w(TAG, "Backup export failed for events(${b.id}): ${e.message}") }
+            try { allCheckpoints.addAll(memoryCheckpointDao.getCheckpointsForBot(b.id)) } catch (ce: CancellationException) { throw ce } catch (e: Exception) { Log.w(TAG, "Backup export failed for checkpoints(${b.id}): ${e.message}") }
+            try { allCast.addAll(castMemberDao.getCastMembersForBot(b.id)) } catch (ce: CancellationException) { throw ce } catch (e: Exception) { Log.w(TAG, "Backup export failed for cast(${b.id}): ${e.message}") }
+            try { allEmotions.addAll(emotionDao.getEmotionsForBot(b.id)) } catch (ce: CancellationException) { throw ce } catch (e: Exception) { Log.w(TAG, "Backup export failed for emotions(${b.id}): ${e.message}") }
+            try { allTriggers.addAll(sensitiveTriggerDao.getTriggersForBot(b.id)) } catch (ce: CancellationException) { throw ce } catch (e: Exception) { Log.w(TAG, "Backup export failed for triggers(${b.id}): ${e.message}") }
+            try { allRoutines.addAll(routineDao.getRoutinesForBot(b.id)) } catch (ce: CancellationException) { throw ce } catch (e: Exception) { Log.w(TAG, "Backup export failed for routines(${b.id}): ${e.message}") }
+            try { allRelations.addAll(entityRelationDao.getRelationsForBot(b.id)) } catch (ce: CancellationException) { throw ce } catch (e: Exception) { Log.w(TAG, "Backup export failed for relations(${b.id}): ${e.message}") }
+            try { allMilestones.addAll(milestoneDao.getMilestonesForBot(b.id)) } catch (ce: CancellationException) { throw ce } catch (e: Exception) { Log.w(TAG, "Backup export failed for milestones(${b.id}): ${e.message}") }
+            try { allPendingReappraisals.addAll(pendingReappraisalDao.getAllForBot(b.id)) } catch (ce: CancellationException) { throw ce } catch (e: Exception) { Log.w(TAG, "Backup export failed for reappraisals(${b.id}): ${e.message}") }
+            try { allArchivedMemories.addAll(archivedMemoryDao.getArchivesForBot(b.id)) } catch (ce: CancellationException) { throw ce } catch (e: Exception) { Log.w(TAG, "Backup export failed for archives(${b.id}): ${e.message}") }
+            try { allEntityRegistry.addAll(entityRegistryDao.getEntitiesForBot(b.id)) } catch (ce: CancellationException) { throw ce } catch (e: Exception) { Log.w(TAG, "Backup export failed for entityRegistry(${b.id}): ${e.message}") }
+            try { storyProgressDao.getProgressForBot(b.id)?.let { allStoryProgress.add(it) } } catch (ce: CancellationException) { throw ce } catch (e: Exception) { Log.w(TAG, "Backup export failed for storyProgress(${b.id}): ${e.message}") }
+            try { allEmotionHistory.addAll(emotionHistoryDao.getAllHistoryForBot(b.id)) } catch (ce: CancellationException) { throw ce } catch (e: Exception) { Log.w(TAG, "Backup export failed for emotionHistory(${b.id}): ${e.message}") }
+            try { allAffectionEvents.addAll(affectionEventDao.getEventsForBotList(b.id)) } catch (ce: CancellationException) { throw ce } catch (e: Exception) { Log.w(TAG, "Backup export failed for affectionEvents(${b.id}): ${e.message}") }
+            try { allMemoryFragments.addAll(memoryFragmentDao.getRecentFragments(b.id, 5000)) } catch (ce: CancellationException) { throw ce } catch (e: Exception) { Log.w(TAG, "Backup export failed for memoryFragments(${b.id}): ${e.message}") }
         }
 
         val rawCustomProviders = try {
             customProviderDao.getAllProviders()
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Exception) {
             Log.w(TAG, "Backup export failed for customProviders: ${e.message}")
             emptyList()
@@ -207,10 +210,10 @@ class BackupSnapshotManager(
             rawSettings.sanitizedForBackup()
         }
 
-        val allLorebooks = try { lorebookDao.getAllLorebooks() } catch (e: Exception) { Log.w(TAG, "Backup export failed for lorebooks: ${e.message}"); emptyList() }
-        val allLorebookEntries = try { lorebookDao.getAllEntries() } catch (e: Exception) { Log.w(TAG, "Backup export failed for lorebookEntries: ${e.message}"); emptyList() }
-        val allBotLorebookLinks = try { lorebookDao.getAllLinks() } catch (e: Exception) { Log.w(TAG, "Backup export failed for botLorebookLinks: ${e.message}"); emptyList() }
-        val allSceneTemplates = try { sceneTemplateDao.getAllTemplates() } catch (e: Exception) { Log.w(TAG, "Backup export failed for sceneTemplates: ${e.message}"); emptyList() }
+        val allLorebooks = try { lorebookDao.getAllLorebooks() } catch (ce: CancellationException) { throw ce } catch (e: Exception) { Log.w(TAG, "Backup export failed for lorebooks: ${e.message}"); emptyList() }
+        val allLorebookEntries = try { lorebookDao.getAllEntries() } catch (ce: CancellationException) { throw ce } catch (e: Exception) { Log.w(TAG, "Backup export failed for lorebookEntries: ${e.message}"); emptyList() }
+        val allBotLorebookLinks = try { lorebookDao.getAllLinks() } catch (ce: CancellationException) { throw ce } catch (e: Exception) { Log.w(TAG, "Backup export failed for botLorebookLinks: ${e.message}"); emptyList() }
+        val allSceneTemplates = try { sceneTemplateDao.getAllTemplates() } catch (ce: CancellationException) { throw ce } catch (e: Exception) { Log.w(TAG, "Backup export failed for sceneTemplates: ${e.message}"); emptyList() }
 
         return BackupSnapshot(
             version = CURRENT_BACKUP_VERSION,
@@ -264,6 +267,9 @@ class BackupSnapshotManager(
 
             // Security cleanup: delete any legacy plaintext backup file in external storage
             cleanupLegacyExternalBackups(ctx)
+        } catch (ce: CancellationException) {
+            try { if (tmpFile.exists()) tmpFile.delete() } catch (_: Exception) {}
+            throw ce
         } catch (e: Exception) {
             try { if (tmpFile.exists()) tmpFile.delete() } catch (_: Exception) {}
             Log.w(TAG, "Auto-backup write failed: ${e.message}")
@@ -287,6 +293,8 @@ class BackupSnapshotManager(
                 doActualBackup()
             }
             summary.botsCount > 0
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Exception) {
             Log.w(TAG, "Auto-restore failed: ${e.message}")
             false
@@ -334,8 +342,8 @@ class BackupSnapshotManager(
         val turnRollbackSnapshotDao = db.turnRollbackSnapshotDao()
         val messageVersionDao = db.messageVersionDao()
 
-        val existingSettings = try { settingsDao.getUserSettings() } catch (_: Exception) { null }
-        val existingCustomProviders = try { customProviderDao.getAllProviders() } catch (_: Exception) { emptyList() }
+        val existingSettings = try { settingsDao.getUserSettings() } catch (ce: CancellationException) { throw ce } catch (_: Exception) { null }
+        val existingCustomProviders = try { customProviderDao.getAllProviders() } catch (ce: CancellationException) { throw ce } catch (_: Exception) { emptyList() }
         // Encrypt any newly imported API keys from the snapshot while preserving existing device keys intact
         val encryptedIncoming = SecureApiKeyVault.encryptSettingsKeys(snapshot.settings)
         val mergedSettings = encryptedIncoming.mergePreservingExistingKeys(existingSettings)

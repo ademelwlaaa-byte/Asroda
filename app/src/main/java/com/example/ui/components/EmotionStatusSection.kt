@@ -380,7 +380,11 @@ fun EmotionStatusSection(
 
         EmotionBarItem(
             label = "Gerginlik / Stres (${emotion.tension})",
-            value = when (emotion.tension.lowercase()) { "crisis" -> 100; "conflict" -> 50; else -> 0 },
+            value = when (emotion.tension.trim().lowercase(java.util.Locale.ROOT)) {
+                "crisis" -> 100
+                "conflict" -> 50
+                else -> emotion.tension.toIntOrNull()?.coerceIn(0, 100) ?: 0
+            },
             maxValue = 100,
             color = Color(0xFFF472B6),
             icon = "⚡"
@@ -409,11 +413,12 @@ fun EmotionStatusSection(
             )
             emotion.customEmotions.forEach { ce ->
                 Spacer(modifier = Modifier.height(6.dp))
+                val safeMax = ce.maxValue.coerceAtLeast(ce.minValue + 1)
                 val labelText = if (ce.purpose.isNotBlank()) "${ce.name} (${ce.difficulty}) — ${ce.purpose}" else "${ce.name} (${ce.difficulty})"
                 EmotionBarItem(
                     label = labelText,
-                    value = ce.currentValue.coerceIn(ce.minValue, ce.maxValue),
-                    maxValue = ce.maxValue.coerceAtLeast(ce.minValue + 1),
+                    value = ce.currentValue.coerceIn(ce.minValue, safeMax),
+                    maxValue = safeMax,
                     color = MorCamTokens.AmethystGlow,
                     icon = "✦"
                 )
@@ -500,7 +505,7 @@ fun EmotionStatusSection(
                     fontSize = 11.5.sp
                 )
                 Text(
-                    text = "Gerilim: ${worldState.micro.sceneTension.uppercase()}",
+                    text = "Gerilim: ${worldState.micro.sceneTension.uppercase(java.util.Locale.ROOT)}",
                     fontFamily = InterFontFamily,
                     color = MorCamTokens.LavenderMuted,
                     fontSize = 11.5.sp
@@ -570,6 +575,7 @@ fun EmotionStatusSection(
             Spacer(modifier = Modifier.height(8.dp))
 
             var editingCharacter by remember { mutableStateOf<CharacterEmotionEntity?>(null) }
+            var confirmingDeleteCharacterName by remember { mutableStateOf<String?>(null) }
 
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 mergedEmotionEntities.forEach { charEntity ->
@@ -626,7 +632,7 @@ fun EmotionStatusSection(
                                     MorCamCircleIconButton(
                                         icon = Icons.Default.Delete,
                                         contentDescription = "Karakteri sil",
-                                        onClick = { onDeleteCharacter(charEntity.characterName) },
+                                        onClick = { confirmingDeleteCharacterName = charEntity.characterName },
                                         size = 36.dp,
                                         isDestructive = true
                                     )
@@ -656,12 +662,60 @@ fun EmotionStatusSection(
                 }
             }
 
+            confirmingDeleteCharacterName?.let { targetChar ->
+                MorCamDialogShell(
+                    onDismissRequest = { confirmingDeleteCharacterName = null },
+                    title = "Yan Karakteri Sil",
+                    subtitle = "Duygu kaydı kaldırılacak",
+                    icon = Icons.Default.Delete
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                        Text(
+                            text = "'$targetChar' karakterinin duygu ve ilişki kaydını silmek istediğine emin misin?",
+                            fontFamily = LiterarySerifFontFamily,
+                            color = MorCamTokens.LavenderLight,
+                            fontSize = 13.sp,
+                            lineHeight = 19.sp
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            MorCamCapsuleButton(
+                                text = "Vazgeç",
+                                onClick = { confirmingDeleteCharacterName = null },
+                                variant = MorCamButtonVariant.Secondary,
+                                modifier = Modifier.weight(1f)
+                            )
+                            MorCamCapsuleButton(
+                                text = "Sil",
+                                onClick = {
+                                    onDeleteCharacter?.invoke(targetChar)
+                                    confirmingDeleteCharacterName = null
+                                },
+                                variant = MorCamButtonVariant.Destructive,
+                                icon = Icons.Default.Delete,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+                }
+            }
+
             editingCharacter?.let { charEntity ->
                 val currentEmotion = remember(charEntity.emotionState) { EmotionState.fromJson(charEntity.emotionState) }
                 var editMood by remember(charEntity) { mutableStateOf(currentEmotion.mood) }
                 var editAffection by remember(charEntity) { mutableStateOf(currentEmotion.affection.toFloat()) }
                 var editTrust by remember(charEntity) { mutableStateOf(currentEmotion.trust.toFloat()) }
-                var editTension by remember(charEntity) { mutableStateOf(currentEmotion.tension.toIntOrNull() ?: 10) }
+                var editTension by remember(charEntity) {
+                    val initialTension = currentEmotion.tension.toIntOrNull()
+                        ?: when (currentEmotion.tension.trim().lowercase(java.util.Locale.ROOT)) {
+                            "crisis" -> 90
+                            "conflict" -> 55
+                            else -> 10
+                        }
+                    mutableStateOf(initialTension.coerceIn(0, 100))
+                }
 
                 MorCamDialogShell(
                     onDismissRequest = { editingCharacter = null },
@@ -872,6 +926,9 @@ fun EmotionStatusSection(
                     )
                 }
             } else {
+                val timelineDateFmt = remember {
+                    java.text.SimpleDateFormat("dd MMM, HH:mm", EMOTION_TR_LOCALE)
+                }
                 Column(
                     modifier = Modifier.fillMaxWidth(),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
@@ -879,10 +936,11 @@ fun EmotionStatusSection(
                     affectionEvents.forEach { ev ->
                         val isPos = ev.scoreDelta > 0
                         val badgeText = if (isPos) "+${ev.scoreDelta}" else "${ev.scoreDelta}"
-                        val dateStr = try {
-                            val sdf = java.text.SimpleDateFormat("dd MMM, HH:mm", java.util.Locale.forLanguageTag("tr-TR"))
-                            sdf.format(java.util.Date(ev.timestamp))
-                        } catch (e: Exception) { "" }
+                        val dateStr = remember(ev.timestamp) {
+                            try {
+                                timelineDateFmt.format(java.util.Date(ev.timestamp))
+                            } catch (e: Exception) { "" }
+                        }
 
                         Row(
                             modifier = Modifier

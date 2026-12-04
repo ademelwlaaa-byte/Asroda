@@ -180,7 +180,15 @@ class RoutineNotificationWorker(
 
                 val routines = try {
                     db.routineDao().getRoutinesForBot(bot.id)
+                } catch (ce: CancellationException) {
+                    throw ce
                 } catch (_: Exception) { continue }
+
+                val botDisplayTitle = if (bot.mode == "universe") {
+                    bot.universeName.ifBlank { bot.aiName }
+                } else {
+                    bot.aiName.ifBlank { bot.universeName }
+                }.ifBlank { "Karakterin" }
 
                 var sentForBot = false
                 for (routine in routines) {
@@ -205,7 +213,7 @@ class RoutineNotificationWorker(
 
                     val notif = NotificationCompat.Builder(ctx, CHANNEL_ID)
                         .setSmallIcon(R.drawable.ic_notification_emochi)
-                        .setContentTitle("${bot.aiName} seni bekliyor")
+                        .setContentTitle("$botDisplayTitle seni bekliyor")
                         .setContentText(safeText)
                         .setPriority(NotificationCompat.PRIORITY_DEFAULT)
                         .setContentIntent(pi)

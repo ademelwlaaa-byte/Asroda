@@ -1077,14 +1077,14 @@ class MemoryRetrievalManager(
             lastUserMsg.isNotBlank() &&
             MemoryEngine.isTrivialCasualMessage(lastUserMsg)
         ) {
-            val coreOrLockedFacts = index.facts
+            val activeNonDisputed = index.facts
                 .map { it.entity }
-                .filter { f ->
-                    !MemoryLifecycleCodec.isDisputed(f.confidence) &&
-                        (f.userCorrected || MemoryLifecycleCodec.parse(f.confidence).tier == MemoryTier.CORE)
-                }
+                .filter { f -> !MemoryLifecycleCodec.isDisputed(f.confidence) }
+            val coreOrLockedFacts = activeNonDisputed
                 .sortedWith(
                     compareByDescending<MemoryFactEntity> { it.userCorrected }
+                        .thenByDescending { MemoryLifecycleCodec.parse(it.confidence).tier == MemoryTier.CORE }
+                        .thenByDescending { MemoryLifecycleCodec.parse(it.confidence).tier == MemoryTier.ARC }
                         .thenByDescending { it.lastConfirmedAt }
                 )
                 .take(6)
@@ -1159,13 +1159,15 @@ class MemoryRetrievalManager(
         val isPlainSingleFact = lastUserMsg.isNotBlank() && MemoryEngine.isDirectSingleFactQuestion(lastUserMsg)
         if (temporalTarget == null && isPlainSingleFact && topFactConf >= 0.88f && factGap >= 0.18f) {
             val fastFacts = buildAnchoredFacts(index, factCands.take(4).map { it.fact })
-            val latestCp = index.checkpoints.map { it.entity }.sortedByDescending { it.checkpointNumber }.take(1)
+            val latestTwoEvents = index.events.map { it.entity }.sortedByDescending { it.timestamp }.take(2)
+            val latestTwoFragments = index.fragments.map { it.entity }.sortedByDescending { it.createdAt }.take(2)
+            val latestCp = regularCheckpoints.take(1)
             val budget = MemoryEngine.computeDynamicMemoryBudget(MemoryEngine.RagRouteMode.HYBRID_FAST, modelContextWindowTokens)
             val packed = MemoryEngine.buildBoundedMemoryBlock(
                 facts = fastFacts,
-                events = emptyList(),
+                events = latestTwoEvents,
                 checkpoints = latestCp,
-                fragments = emptyList(),
+                fragments = latestTwoFragments,
                 maxTokens = budget,
                 graphResolutionNote = resolvedGraphNote
             )
@@ -1182,7 +1184,8 @@ class MemoryRetrievalManager(
                 topHybridConfidence = topFactConf,
                 hybridConfidenceGap = factGap,
                 temporalTargetMatched = false,
-                graphResolutionNote = resolvedGraphNote
+                graphResolutionNote = resolvedGraphNote,
+                sagaSummaries = allSagaSummaries
             )
         }
 
@@ -1630,7 +1633,7 @@ Eğer kullanıcı çok soyut/dolaylı bir konuya değindiyse ve aşağıdaki ada
         if (candidateMsgs.isEmpty()) return@withContext emptyList()
 
         val scored = candidateMsgs.values.map { msg ->
-            val cleanText = msg.text.replace(Regex("""\[\[STATE_JSON[\s\S]*?\]\]"""), "")
+            val cleanText = com.example.util.ResponseSanitizer.stripAllInternalProtocolBlocks(msg.text)
                 .replace(Regex("""\s+"""), " ")
                 .trim()
             val normMsg = TurkishTextAnalyzer.normalize(cleanText)

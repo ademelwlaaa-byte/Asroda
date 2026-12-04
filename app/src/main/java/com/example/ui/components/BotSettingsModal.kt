@@ -56,6 +56,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.only
@@ -84,6 +85,7 @@ import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Update
 import androidx.compose.material.icons.filled.Wallpaper
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.material3.AlertDialog
@@ -177,7 +179,7 @@ fun BotSettingsModal(
     onDeleteBot: () -> Unit,
     onCloneBot: (() -> Unit)? = null
 ) {
-    BackHandler { onDismiss() }
+    // Sub-modal-aware BackHandler registered after state declarations below
 
     val isUniverse = bot.mode == "universe"
     val context = LocalContext.current
@@ -285,6 +287,11 @@ fun BotSettingsModal(
     var showExportDialog by remember { mutableStateOf(false) }
     var showReanalyzeBaselineConfirm by remember { mutableStateOf(false) }
     var isReanalyzingBaseline by remember { mutableStateOf(false) }
+    val isRecalibratingTimeline by viewModel.isRecalibratingTimeline.collectAsStateWithLifecycle()
+    var recalibratedStoryDayOverride by remember(bot.id) { mutableStateOf<Long?>(null) }
+    var recalibratedCalendarOverride by remember(bot.id) { mutableStateOf<String?>(null) }
+    var recalibratedSceneTimeOverride by remember(bot.id) { mutableStateOf<String?>(null) }
+    var recalibratedAgeOverride by remember(bot.id) { mutableStateOf<Int?>(null) }
     val canPublishBot = remember(bot.id, bot.isTemplate) {
         com.example.data.repository.EmochiRepository.isBotPublishable(bot)
     }
@@ -375,6 +382,10 @@ fun BotSettingsModal(
             emotionState = emotionJson,
             previousEmotionState = resolvedPreviousEmotion,
             worldAtmosphere = worldJson,
+            storyDayCounter = recalibratedStoryDayOverride ?: bot.storyDayCounter,
+            storyCalendarDate = recalibratedCalendarOverride ?: bot.storyCalendarDate,
+            sceneTime = recalibratedSceneTimeOverride ?: bot.sceneTime,
+            currentAge = recalibratedAgeOverride ?: bot.currentAge,
             updatedAt = System.currentTimeMillis()
         )
     }
@@ -444,6 +455,7 @@ fun BotSettingsModal(
                 .fillMaxSize()
                 .statusBarsPadding()
                 .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom))
+                .imePadding()
         ) {
             // ══════════════════════════════════════════════════════════════════════
             // 1. PURPOSE-BUILT MOR CAM GLASS SETTINGS HEADER
@@ -559,6 +571,9 @@ fun BotSettingsModal(
                                 )
                             )
                         }
+                        val builtInSettingsAvatarRes = remember(bot.id, bot.aiName, bot.universeName, bot.scenario) {
+                            com.example.ui.screens.resolveBuiltInBotAvatarRes(bot)
+                        }
                         if (avatarUrl.isNotBlank()) {
                             BotAvatarImage(
                                 avatarUrl = avatarUrl,
@@ -569,6 +584,16 @@ fun BotSettingsModal(
                                     .aspectRatio(1f)
                                     .clip(CircleShape),
                                 fallback = fallbackInitial
+                            )
+                        } else if (builtInSettingsAvatarRes != null) {
+                            androidx.compose.foundation.Image(
+                                painter = androidx.compose.ui.res.painterResource(id = builtInSettingsAvatarRes),
+                                contentDescription = displayTitle,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier
+                                    .size(31.dp)
+                                    .aspectRatio(1f)
+                                    .clip(CircleShape)
                             )
                         } else {
                             fallbackInitial()
@@ -1057,7 +1082,7 @@ fun BotSettingsModal(
                                 if (avatarUrl.isNotBlank() || chatBgUrl.isNotBlank()) {
                                     MorCamIconChoicePill(
                                         icon = Icons.Default.Refresh,
-                                        label = "Sıfırla",
+                                        label = if (chatBgUrl.isNotBlank()) "Arka Planı Sil" else "Portreyi Sil",
                                         isSelected = false,
                                         onClick = {
                                             if (chatBgUrl.isNotBlank()) chatBgUrl = ""
@@ -1328,6 +1353,55 @@ fun BotSettingsModal(
                                 }
                             }
 
+                            Spacer(modifier = Modifier.height(8.dp))
+
+                            // Yeni Sürüm: Tüm mesajlara bakarak hikâye zaman çizelgesini doğru zamana hizala
+                            MorCamIconChoicePill(
+                                icon = Icons.Default.Update,
+                                label = if (isRecalibratingTimeline) {
+                                    "Zaman Çizelgesi Tüm Mesajlardan Hesaplanıyor..."
+                                } else {
+                                    "Zaman Çizelgesini Tüm Mesajlara Göre Düzenle (Yeni Sürüm)"
+                                },
+                                isSelected = false,
+                                onClick = {
+                                    if (!isRecalibratingTimeline) {
+                                        viewModel.recalibrateTimelineFromAllMessages(bot.id) { res ->
+                                            res.onSuccess { info ->
+                                                recalibratedStoryDayOverride = info.newDay
+                                                recalibratedCalendarOverride = info.newCalendarDate
+                                                recalibratedSceneTimeOverride = info.newSceneTime
+                                                recalibratedAgeOverride = info.updatedBot.currentAge
+                                                val prettySlot = com.example.data.repository.TimePerceptionEngine
+                                                    .prettySceneTime(info.newSceneTime)
+                                                if (prettySlot.isNotBlank()) {
+                                                    localWorldState = localWorldState.copy(
+                                                        meso = localWorldState.meso.copy(timeOfDay = prettySlot)
+                                                    )
+                                                }
+                                                val modeTag = if (info.usedAi) "Hibrit AI" else "Yerel Tarama"
+                                                Toast.makeText(
+                                                    context,
+                                                    "Zaman hizalandı: Gün ${info.newDay}" +
+                                                        (if (prettySlot.isNotBlank()) " · $prettySlot" else "") +
+                                                        " (${info.scannedMessageCount} mesaj · $modeTag) ✨",
+                                                    Toast.LENGTH_LONG
+                                                ).show()
+                                            }.onFailure { err ->
+                                                Toast.makeText(
+                                                    context,
+                                                    "Zaman çizelgesi düzenlenemedi: ${err.message}",
+                                                    Toast.LENGTH_SHORT
+                                                ).show()
+                                            }
+                                        }
+                                    }
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("bot_settings_recalibrate_timeline_btn")
+                            )
+
                             MorCamHairlineDivider()
 
                             // Sistem #22: Active Sensitive Triggers & Open Emotional Reappraisals
@@ -1561,7 +1635,7 @@ fun BotSettingsModal(
                                                     )
                                                     Box(
                                                         modifier = Modifier
-                                                            .size(34.dp)
+                                                            .size(40.dp)
                                                             .clip(CircleShape)
                                                             .background(Color(0x33F87171))
                                                             .border(0.9.dp, Color(0x88F87171), CircleShape)
@@ -1576,7 +1650,7 @@ fun BotSettingsModal(
                                                             Icons.Default.Delete,
                                                             contentDescription = "Sil",
                                                             tint = Color(0xFFFCA5A5),
-                                                            modifier = Modifier.size(15.dp)
+                                                            modifier = Modifier.size(16.dp)
                                                         )
                                                     }
                                                 }
@@ -1634,7 +1708,7 @@ fun BotSettingsModal(
                                                     }
                                                     Box(
                                                         modifier = Modifier
-                                                            .size(30.dp)
+                                                            .size(40.dp)
                                                             .clip(CircleShape)
                                                             .background(Color(0x28F87171))
                                                             .clickable { deleteConfirmCast = member },
@@ -1644,7 +1718,7 @@ fun BotSettingsModal(
                                                             Icons.Default.Close,
                                                             contentDescription = "Kaldır",
                                                             tint = Color(0xFFFCA5A5),
-                                                            modifier = Modifier.size(14.dp)
+                                                            modifier = Modifier.size(16.dp)
                                                         )
                                                     }
                                                 }
@@ -2298,7 +2372,9 @@ fun BotSettingsModal(
 
     // 3. Advanced Character & Side-Character Emotion Control Studio Modal
     if (showEmotionControlModal) {
-        val currentDraft = remember(localEmotionState, charList) { buildUpdatedBotEntity() }
+        val currentDraft = remember(aiName, universeName, personality, scenario, localEmotionState, charList) {
+            buildUpdatedBotEntity()
+        }
         CharacterEmotionControlModal(
             bot = currentDraft,
             characterEmotions = characterEmotions,
@@ -2527,6 +2603,14 @@ fun BotSettingsModal(
                 }
             }
         }
+    }
+
+    val hasOpenSubModal = showBackupAndCloneSheet || showResetAndDeleteSheet ||
+        confirmResetChat || confirmDeleteBot || deleteConfirmCast != null ||
+        showReanalyzeBaselineConfirm || showNeuralVault || showEmotionControlModal ||
+        showLorebookModal || showSystemPromptSheet || showExportDialog
+    BackHandler(enabled = !hasOpenSubModal) {
+        onDismiss()
     }
 }
 

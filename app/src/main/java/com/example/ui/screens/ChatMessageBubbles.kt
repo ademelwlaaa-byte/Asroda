@@ -197,11 +197,14 @@ internal fun IsolatedStreamingBotBubbleText(
 ) {
     val activeStreamingId by streamingMsgIdFlow.collectAsStateWithLifecycle()
     val isThisStreaming = activeStreamingId == messageId
-    val displayText = if (isThisStreaming) {
+    val rawDisplayText = if (isThisStreaming) {
         val liveText by streamingTextFlow.collectAsStateWithLifecycle()
         liveText ?: persistedText
     } else {
         persistedText
+    }
+    val displayText = remember(messageId, rawDisplayText) {
+        com.example.util.ResponseSanitizer.stripAllInternalProtocolBlocks(rawDisplayText)
     }
     val isThinking = if (isThisStreaming) {
         val thinking by isStreamingThinkingFlow.collectAsStateWithLifecycle()
@@ -981,6 +984,7 @@ internal fun ChatUserMessageItem(
                 fun UserGlassActionPill(
                     iconType: String? = null,
                     label: String,
+                    enabled: Boolean = true,
                     isDanger: Boolean = false,
                     isActive: Boolean = false,
                     pillModifier: Modifier = Modifier,
@@ -990,8 +994,10 @@ internal fun ChatUserMessageItem(
                     Row(
                         modifier = pillModifier
                             .height(40.dp)
+                            .graphicsLayer { alpha = if (enabled) 1f else 0.45f }
                             .cosmicTapSpring(
                                 interactionSource = pillInteraction,
+                                enabled = enabled,
                                 pressedScale = 0.93f,
                                 cornerRadius = 20.dp
                             )
@@ -1022,7 +1028,7 @@ internal fun ChatUserMessageItem(
                                 RoundedCornerShape(50)
                             )
                             .morCamTopAndBottomSpecular(cornerRadius = 20.dp, topSheenAlpha = 0.22f, bottomFlareAlpha = 0.44f)
-                            .clickable(interactionSource = pillInteraction, indication = null) { onClick() }
+                            .clickable(enabled = enabled, interactionSource = pillInteraction, indication = null) { onClick() }
                             .padding(start = if (iconType != null) 7.dp else 14.dp, end = 16.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -1049,7 +1055,7 @@ internal fun ChatUserMessageItem(
                     android.widget.Toast.makeText(context, "Kopyalandı", android.widget.Toast.LENGTH_SHORT).show()
                 }
 
-                UserGlassActionPill(iconType = "continue", label = "Devam Et") {
+                UserGlassActionPill(iconType = "continue", label = "Devam Et", enabled = !isSending) {
                     if (!isSending) {
                         onContinueScene()
                     }
@@ -1171,6 +1177,7 @@ internal fun ChatBotMessageItem(
     onRewind: () -> Unit,
     onDelete: () -> Unit,
     olderVersionPreview: com.example.ui.viewmodel.OlderVersionPreviewState? = null,
+    isSwitchingVersion: Boolean = false,
     isGeneratingSceneImage: Boolean = false,
     guestBotsById: Map<String, BotEntity> = emptyMap(),
     onSwitchVersion: ((Int) -> Unit)? = null,
@@ -1182,6 +1189,8 @@ internal fun ChatBotMessageItem(
 ) {
     val clipboardManager = LocalClipboardManager.current
     val context = LocalContext.current
+    val haptic = androidx.compose.ui.platform.LocalHapticFeedback.current
+    val isActionLocked = isSending || isSwitchingVersion
     val isSceneImageEnabled by com.example.util.AppFeatureFlags.sceneImage.collectAsStateWithLifecycle()
     val isGuestSpeaker = msg.speakerBotId.isNotBlank() && msg.speakerBotId != bot.id && msg.speakerName.isNotBlank()
     val guestBot = remember(msg.speakerBotId, guestBotsById) { guestBotsById[msg.speakerBotId] }
@@ -1335,6 +1344,15 @@ internal fun ChatBotMessageItem(
                         )
                     )
                 }
+                val effectiveBotForAvatar = if (isGuestSpeaker) guestBot ?: bot else bot
+                val builtInBubbleAvatarRes = remember(
+                    effectiveBotForAvatar.id,
+                    effectiveBotForAvatar.aiName,
+                    effectiveBotForAvatar.universeName,
+                    effectiveBotForAvatar.scenario
+                ) {
+                    resolveBuiltInBotAvatarRes(effectiveBotForAvatar)
+                }
                 if (effectiveAvatarUrl.isNotBlank()) {
                     BotAvatarImage(
                         avatarUrl = effectiveAvatarUrl,
@@ -1348,6 +1366,19 @@ internal fun ChatBotMessageItem(
                                 else Modifier
                             ),
                         fallback = fallbackSigilText
+                    )
+                } else if (builtInBubbleAvatarRes != null) {
+                    androidx.compose.foundation.Image(
+                        painter = androidx.compose.ui.res.painterResource(id = builtInBubbleAvatarRes),
+                        contentDescription = if (isGuestSpeaker) msg.speakerName else headerTitle,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .size(bW * (54f / 841f))
+                            .clip(CircleShape)
+                            .then(
+                                if (isGuestSpeaker) Modifier.border(1.3.dp, Color(0xCC34D399), CircleShape)
+                                else Modifier
+                            )
                     )
                 } else {
                     fallbackSigilText()
@@ -1592,8 +1623,8 @@ internal fun ChatBotMessageItem(
         if (msg.versionCount > 1 && onSwitchVersion != null) {
             val shownIdx = (olderVersionPreview?.versionIndex ?: msg.activeVersionIndex)
                 .coerceIn(0, (msg.versionCount - 1).coerceAtLeast(0))
-            val canGoPrev = !isSending && shownIdx > 0
-            val canGoNext = !isSending && shownIdx < (msg.versionCount - 1)
+            val canGoPrev = !isActionLocked && shownIdx > 0
+            val canGoNext = !isActionLocked && shownIdx < (msg.versionCount - 1)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1612,10 +1643,14 @@ internal fun ChatBotMessageItem(
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(32.dp)
+                            .size(36.dp)
                             .clip(CircleShape)
                             .background(if (canGoPrev) Color(0x664C1D95) else Color.Transparent)
-                            .clickable(enabled = canGoPrev) {
+                            .clickable(
+                                enabled = canGoPrev,
+                                onClickLabel = "Önceki yanıt sürümü"
+                            ) {
+                                haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.TextHandleMove)
                                 onSwitchVersion(shownIdx - 1)
                             }
                             .testTag("msg_version_prev_${msg.id}"),
@@ -1624,7 +1659,7 @@ internal fun ChatBotMessageItem(
                         Text(
                             text = "‹",
                             color = if (canGoPrev) Color.White else Color(0x55E9D5FF),
-                            fontSize = 16.sp,
+                            fontSize = 17.sp,
                             fontWeight = FontWeight.Bold
                         )
                     }
@@ -1640,10 +1675,14 @@ internal fun ChatBotMessageItem(
                     )
                     Box(
                         modifier = Modifier
-                            .size(32.dp)
+                            .size(36.dp)
                             .clip(CircleShape)
                             .background(if (canGoNext) Color(0x664C1D95) else Color.Transparent)
-                            .clickable(enabled = canGoNext) {
+                            .clickable(
+                                enabled = canGoNext,
+                                onClickLabel = "Sonraki yanıt sürümü"
+                            ) {
+                                haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.TextHandleMove)
                                 onSwitchVersion(shownIdx + 1)
                             }
                             .testTag("msg_version_next_${msg.id}"),
@@ -1652,7 +1691,7 @@ internal fun ChatBotMessageItem(
                         Text(
                             text = "›",
                             color = if (canGoNext) Color.White else Color(0x55E9D5FF),
-                            fontSize = 16.sp,
+                            fontSize = 17.sp,
                             fontWeight = FontWeight.Bold
                         )
                     }
@@ -1696,7 +1735,10 @@ internal fun ChatBotMessageItem(
                             .weight(1f)
                             .clip(RoundedCornerShape(50))
                             .background(Color(0x9910B981))
-                            .clickable(enabled = !isSending) { onForkFromPreviewedVersion() }
+                            .clickable(enabled = !isActionLocked) {
+                                haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.TextHandleMove)
+                                onForkFromPreviewedVersion()
+                            }
                             .padding(horizontal = 10.dp, vertical = 6.dp)
                             .testTag("fork_from_preview_button_${msg.id}"),
                         contentAlignment = Alignment.Center
@@ -1723,7 +1765,7 @@ internal fun ChatBotMessageItem(
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
-                            text = "Yalnızca Oku",
+                            text = "Yalnızca Önizle",
                             color = Color(0xFFF3E8FF),
                             fontSize = 11.sp,
                             fontFamily = InterFontFamily,
@@ -1758,6 +1800,7 @@ internal fun ChatBotMessageItem(
                     Row(
                         modifier = pillModifier
                             .height(38.dp)
+                            .graphicsLayer { alpha = if (enabled) 1f else 0.45f }
                             .cosmicTapSpring(
                                 interactionSource = pillInteraction,
                                 enabled = enabled,
@@ -1841,20 +1884,22 @@ internal fun ChatBotMessageItem(
                     horizontalArrangement = Arrangement.spacedBy(7.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    val actionDisplayedText = olderVersionPreview?.text ?: msg.text
                     BotGlassActionPill(
                         iconType = "copy",
                         label = if (copiedMsgId == msg.id) "Kopyalandı ✓" else "Kopyala",
                         isActive = copiedMsgId == msg.id,
                         pillModifier = if (!showSecondaryAiActions) Modifier.weight(1.06f) else Modifier
                     ) {
-                        clipboardManager.setText(AnnotatedString(cleanCopyText(msg.text)))
+                        haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.TextHandleMove)
+                        clipboardManager.setText(AnnotatedString(cleanCopyText(actionDisplayedText)))
                         onCopied()
                         android.widget.Toast.makeText(context, "Kopyalandı", android.widget.Toast.LENGTH_SHORT).show()
                     }
                     BotGlassActionPill(
                         iconType = "continue",
                         label = "Devam Et",
-                        enabled = !isSending,
+                        enabled = !isActionLocked,
                         pillModifier = if (!showSecondaryAiActions) Modifier.weight(1.16f) else Modifier
                     ) {
                         onCloseMenu()
@@ -1879,7 +1924,8 @@ internal fun ChatBotMessageItem(
                             horizontalArrangement = Arrangement.spacedBy(7.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            BotGlassActionPill(label = "🔄 Yeniden Oluştur", enabled = !isSending) {
+                            BotGlassActionPill(label = "🔄 Yeniden Oluştur", enabled = !isActionLocked) {
+                                haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.TextHandleMove)
                                 onCloseMenu()
                                 showSecondaryAiActions = false
                                 onRegenerate()
@@ -1893,7 +1939,7 @@ internal fun ChatBotMessageItem(
                                 if (isThisPillSpeaking) {
                                     onStopSpeaking()
                                 } else {
-                                    onSpeakMessage(msg.id, msg.text)
+                                    onSpeakMessage(msg.id, actionDisplayedText)
                                 }
                             }
                             BotGlassActionPill(
@@ -1902,6 +1948,7 @@ internal fun ChatBotMessageItem(
                             ) {
                                 val willStar = !msg.isStarred
                                 if (willStar) starBurstTrigger += 1
+                                haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.TextHandleMove)
                                 onToggleStar()
                                 android.widget.Toast.makeText(
                                     context,
@@ -1917,8 +1964,10 @@ internal fun ChatBotMessageItem(
                             if (onBranchFromHere != null) {
                                 BotGlassActionPill(
                                     label = "🌿 Buradan Dallan",
+                                    enabled = !isActionLocked,
                                     pillModifier = Modifier.testTag("msg_menu_branch_${msg.id}")
                                 ) {
+                                    haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.TextHandleMove)
                                     onCloseMenu()
                                     showSecondaryAiActions = false
                                     onBranchFromHere()
@@ -1927,7 +1976,7 @@ internal fun ChatBotMessageItem(
                             if (isSceneImageEnabled && onGenerateSceneImage != null) {
                                 BotGlassActionPill(
                                     label = if (isGeneratingSceneImage) "🎨 Çiziliyor..." else "🎨 Sahneyi Görselleştir",
-                                    enabled = !isGeneratingSceneImage && !isSending,
+                                    enabled = !isGeneratingSceneImage && !isActionLocked,
                                     pillModifier = Modifier.testTag("msg_generate_scene_image_${msg.id}")
                                 ) {
                                     onCloseMenu()
@@ -1941,6 +1990,7 @@ internal fun ChatBotMessageItem(
                                 onEdit()
                             }
                             BotGlassActionPill(label = "🗑️ Sil", isDanger = true) {
+                                haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
                                 onCloseMenu()
                                 showSecondaryAiActions = false
                                 onDelete()
@@ -1994,6 +2044,7 @@ internal fun ChatMessageTimelineList(
     activeHighlightQuery: String,
     copiedMsgId: String?,
     isSending: Boolean,
+    isSwitchingVersion: Boolean = false,
     emotionAuraColor: Color,
     reactionEmojis: List<String>,
     rootSize: IntSize,
@@ -2094,16 +2145,10 @@ internal fun ChatMessageTimelineList(
             val isOldMessage = (validMessages.size - index) > 5
             val timeFormatted = remember(msg.timestamp) { formatBubbleClockTime(msg.timestamp) }
 
-            if (editingMessageId == msg.id) {
-                ChatInlineEditMessageCard(
-                    editingText = editingText,
-                    rootSize = rootSize,
-                    blurredBgBitmap = blurredBgBitmap,
-                    onEditingTextChange = onEditingTextChange,
-                    onCancel = onCancelEdit,
-                    onSave = { onSaveEdit(msg.id, editingText) }
-                )
-            } else if (msg.role == "user") {
+            // Phase 6: Never swap bubbles inline for editing — ChatEditMessageModal overlays
+            // cleanly with imePadding so LazyColumn remains 100% stationary (0px shift).
+            val isFocusedHighlight = highlightedMessageId == msg.id || editingMessageId == msg.id
+            if (msg.role == "user") {
                 val hasBotStartedReplying = index < lastNonBlankAssistantIndex
                 ChatUserMessageItem(
                     msg = msg,
@@ -2111,14 +2156,14 @@ internal fun ChatMessageTimelineList(
                     isOldMessage = isOldMessage,
                     hasBotStartedReplying = hasBotStartedReplying,
                     isFreshMsg = msg.id !in initialMessageIds,
-                    isHighlighted = highlightedMessageId == msg.id,
+                    isHighlighted = isFocusedHighlight,
                     isExpandedOld = msg.id in expandedOldMessageIds,
                     isMenuOpen = expandedUserMenuMessageId == msg.id,
                     isReactionPickerOpen = reactionPickerMessageId == msg.id,
                     anyReactionPickerOpen = reactionPickerMessageId != null,
                     activeHighlightQuery = activeHighlightQuery,
                     copiedMsgId = copiedMsgId,
-                    isSending = isSending,
+                    isSending = isSending || isSwitchingVersion,
                     reactionEmojis = reactionEmojis,
                     rootSize = rootSize,
                     blurredBgBitmap = blurredBgBitmap,
@@ -2146,7 +2191,7 @@ internal fun ChatMessageTimelineList(
                     isOldMessage = isOldMessage,
                     isLastMessage = index == validMessages.lastIndex,
                     isFreshMsg = msg.id !in initialMessageIds,
-                    isHighlighted = highlightedMessageId == msg.id,
+                    isHighlighted = isFocusedHighlight,
                     isExpandedOld = msg.id in expandedOldMessageIds,
                     isMenuOpen = expandedMenuMessageId == msg.id,
                     isReactionPickerOpen = reactionPickerMessageId == msg.id,
@@ -2179,6 +2224,7 @@ internal fun ChatMessageTimelineList(
                     onRewind = { onRequestRewind(msg.id) },
                     onDelete = { onDeleteMessage(msg.id) },
                     olderVersionPreview = olderVersionPreviews[msg.id],
+                    isSwitchingVersion = isSwitchingVersion,
                     isGeneratingSceneImage = msg.id in generatingSceneImageIds,
                     guestBotsById = guestBotsById,
                     onSwitchVersion = onSwitchMessageVersion?.let { cb -> { idx -> cb(msg.id, idx) } },

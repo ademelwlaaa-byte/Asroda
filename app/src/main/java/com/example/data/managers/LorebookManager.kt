@@ -61,7 +61,7 @@ class LorebookManager(
         fun normalizeTr(text: String): String {
             return text
                 .lowercase(TR_LOCALE)
-                .replace('\u0307', ' ') // stray combining dot after İ lowercasing
+                .replace("\u0307", "") // stray combining dot after İ lowercasing (must remove, not split word!)
                 .replace(PUNCT_REGEX, " ")
                 .replace(MULTI_SPACE_REGEX, " ")
                 .trim()

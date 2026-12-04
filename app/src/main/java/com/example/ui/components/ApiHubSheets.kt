@@ -455,8 +455,7 @@ internal fun GlobalGlassCard(
     contentPadding: PaddingValues = PaddingValues(horizontal = 14.dp, vertical = 11.dp),
     content: @Composable ColumnScope.() -> Unit
 ) {
-    val context = androidx.compose.ui.platform.LocalContext.current
-    val plates = remember(context) { loadGlobalSettingsRefPlates(context) }
+    val plates = rememberGlobalSettingsRefPlates()
     Column(
         modifier = modifier
             .drawRefCard3Slice(
@@ -491,8 +490,7 @@ internal fun GlobalGlassIconOrb(
     orbStyle: GlobalOrbStyle? = null,
     content: @Composable () -> Unit
 ) {
-    val context = androidx.compose.ui.platform.LocalContext.current
-    val plates = remember(context) { loadGlobalSettingsRefPlates(context) }
+    val plates = rememberGlobalSettingsRefPlates()
     val resolvedStyle = orbStyle ?: if (highlighted) GlobalOrbStyle.FOOTER_CHECK else GlobalOrbStyle.HEADER_LEFT
     val (plateBmp, bleedFrac) = when (resolvedStyle) {
         GlobalOrbStyle.HEADER_LEFT -> plates.orbLeft to 0.220f
@@ -692,7 +690,7 @@ internal fun GlobalGlassInputField(
             if (isSecret && onToggleSecret != null) {
                 Box(
                     modifier = Modifier
-                        .size(32.dp)
+                        .size(40.dp)
                         .clip(CircleShape)
                         .clickable(onClick = onToggleSecret),
                     contentAlignment = Alignment.Center
@@ -892,15 +890,15 @@ internal fun ApiCatalogSearchDialog(
     var selectedCategory by remember { mutableStateOf(ApiCatalogCategory.ALL) }
 
     val filteredProviders = remember(searchQuery, selectedCategory) {
-        val q = searchQuery.trim().lowercase()
+        val q = searchQuery.trim().lowercase(java.util.Locale.ROOT)
         ApiProviderCatalog.catalogProviders.filter { spec ->
             val catMatch = selectedCategory == ApiCatalogCategory.ALL || selectedCategory in spec.categories
             val queryMatch = q.isBlank() ||
-                spec.name.lowercase().contains(q) ||
-                spec.shortDesc.lowercase().contains(q) ||
-                spec.badge.lowercase().contains(q) ||
-                spec.baseUrl.lowercase().contains(q) ||
-                spec.popularModels.any { it.lowercase().contains(q) }
+                spec.name.lowercase(java.util.Locale.ROOT).contains(q) ||
+                spec.shortDesc.lowercase(java.util.Locale.ROOT).contains(q) ||
+                spec.badge.lowercase(java.util.Locale.ROOT).contains(q) ||
+                spec.baseUrl.lowercase(java.util.Locale.ROOT).contains(q) ||
+                spec.popularModels.any { it.lowercase(java.util.Locale.ROOT).contains(q) }
             catMatch && queryMatch
         }
     }
@@ -1368,10 +1366,17 @@ internal fun ApiProviderConfigureDialog(
                                     scope.launch {
                                         isFetchingModels = true
                                         fetchInfo = null
-                                        val list = onFetchModels(spec.baseUrl, apiKey)
-                                        fetchedModels = list
-                                        fetchInfo = if (list.isNotEmpty()) "${list.size} aktif sohbet modeli alındı" else "Canlı liste alınamadı (elle model yazabilirsin)"
-                                        isFetchingModels = false
+                                        try {
+                                            val list = onFetchModels(spec.baseUrl, apiKey.trim())
+                                            fetchedModels = list
+                                            fetchInfo = if (list.isNotEmpty()) "${list.size} aktif sohbet modeli alındı" else "Canlı liste alınamadı (elle model yazabilirsin)"
+                                        } catch (ce: kotlinx.coroutines.CancellationException) {
+                                            throw ce
+                                        } catch (e: Exception) {
+                                            fetchInfo = "Model listesi alınamadı: ${e.message?.take(60) ?: "Bağlantı hatası"}"
+                                        } finally {
+                                            isFetchingModels = false
+                                        }
                                     }
                                 }
                                 .padding(horizontal = 10.dp, vertical = 7.dp)
@@ -1517,8 +1522,15 @@ internal fun ApiProviderConfigureDialog(
                     onClick = {
                         scope.launch {
                             isTesting = true
-                            testResult = onTestConnection(spec.baseUrl, apiKey, modelName.trim(), spec.apiFormat)
-                            isTesting = false
+                            try {
+                                testResult = onTestConnection(spec.baseUrl, apiKey.trim(), modelName.trim(), spec.apiFormat)
+                            } catch (ce: kotlinx.coroutines.CancellationException) {
+                                throw ce
+                            } catch (e: Exception) {
+                                testResult = EmochiRepository.ProviderTestResult(false, false, e.message ?: "Bağlantı testi başarısız")
+                            } finally {
+                                isTesting = false
+                            }
                         }
                     },
                     modifier = Modifier
@@ -1592,7 +1604,10 @@ internal fun CustomApiEditorDialog(
     val scope = rememberCoroutineScope()
 
     val isEditing = editingProvider != null
-    val canSave = baseUrl.trim().length > 8 && modelName.isNotBlank()
+    val urlValidationError = remember(baseUrl) {
+        if (baseUrl.isBlank()) null else com.example.util.CustomApiUrlValidationHelper.validate(baseUrl)
+    }
+    val canSave = baseUrl.trim().length > 8 && urlValidationError == null && modelName.isNotBlank()
 
     val filteredFetchedModels = remember(fetchedModels, modelSearchQuery) {
         val sorted = com.example.util.CustomApiModelSorter.sortForPicker(fetchedModels)
@@ -1794,9 +1809,6 @@ internal fun CustomApiEditorDialog(
                 val endpointInfo = remember(baseUrl) {
                     com.example.util.CustomApiEndpointInfoHelper.inspect(baseUrl)
                 }
-                val urlValidationError = remember(baseUrl) {
-                    if (baseUrl.isBlank()) null else com.example.util.CustomApiUrlValidationHelper.validate(baseUrl)
-                }
                 if (urlValidationError != null) {
                     Text(
                         text = "⚠ $urlValidationError",
@@ -1882,15 +1894,22 @@ internal fun CustomApiEditorDialog(
                                     scope.launch {
                                         isFetching = true
                                         fetchInfo = null
-                                        val models = onFetchModels(baseUrl.trim(), apiKey.trim())
-                                        fetchedModels = models
-                                        if (models.isNotEmpty()) {
-                                            detectedSmallModels = EmochiRepository.detectSmallModelCandidates(models)
-                                            fetchInfo = "${models.size} aktif sohbet modeli bulundu"
-                                        } else {
-                                            fetchInfo = "Aktif model listesi alınamadı (URL/anahtar kontrol et)"
+                                        try {
+                                            val models = onFetchModels(baseUrl.trim(), apiKey.trim())
+                                            fetchedModels = models
+                                            if (models.isNotEmpty()) {
+                                                detectedSmallModels = EmochiRepository.detectSmallModelCandidates(models)
+                                                fetchInfo = "${models.size} aktif sohbet modeli bulundu"
+                                            } else {
+                                                fetchInfo = "Aktif model listesi alınamadı (URL/anahtar kontrol et)"
+                                            }
+                                        } catch (ce: kotlinx.coroutines.CancellationException) {
+                                            throw ce
+                                        } catch (e: Exception) {
+                                            fetchInfo = "Model listesi alınamadı: ${e.message?.take(60) ?: "Bağlantı hatası"}"
+                                        } finally {
+                                            isFetching = false
                                         }
-                                        isFetching = false
                                     }
                                 }
                                 .padding(horizontal = 10.dp, vertical = 7.dp)
@@ -2075,13 +2094,20 @@ internal fun CustomApiEditorDialog(
                             .clickable(enabled = !isTestingUtility && baseUrl.trim().length > 8 && effectiveUtilityTarget.isNotBlank()) {
                                 scope.launch {
                                     isTestingUtility = true
-                                    utilityTestResult = onTestConnection(
-                                        baseUrl.trim(),
-                                        apiKey.trim(),
-                                        effectiveUtilityTarget,
-                                        apiFormat
-                                    )
-                                    isTestingUtility = false
+                                    try {
+                                        utilityTestResult = onTestConnection(
+                                            baseUrl.trim(),
+                                            apiKey.trim(),
+                                            effectiveUtilityTarget,
+                                            apiFormat
+                                        )
+                                    } catch (ce: kotlinx.coroutines.CancellationException) {
+                                        throw ce
+                                    } catch (e: Exception) {
+                                        utilityTestResult = EmochiRepository.ProviderTestResult(false, false, e.message ?: "Bağlantı testi başarısız")
+                                    } finally {
+                                        isTestingUtility = false
+                                    }
                                 }
                             }
                             .padding(horizontal = 12.dp, vertical = 8.dp)
@@ -2235,8 +2261,15 @@ internal fun CustomApiEditorDialog(
                     onClick = {
                         scope.launch {
                             isTesting = true
-                            testResult = onTestConnection(baseUrl.trim(), apiKey.trim(), modelName.trim(), apiFormat)
-                            isTesting = false
+                            try {
+                                testResult = onTestConnection(baseUrl.trim(), apiKey.trim(), modelName.trim(), apiFormat)
+                            } catch (ce: kotlinx.coroutines.CancellationException) {
+                                throw ce
+                            } catch (e: Exception) {
+                                testResult = EmochiRepository.ProviderTestResult(false, false, e.message ?: "Bağlantı testi başarısız")
+                            } finally {
+                                isTesting = false
+                            }
                         }
                     },
                     modifier = Modifier.weight(1f)
@@ -2528,14 +2561,21 @@ internal fun FreeKeylessProvidersDialog(
                                     onClick = {
                                         scope.launch {
                                             testingId = spec.id
-                                            val res = when (spec.id) {
-                                                "pollinations" -> onTestPollinations(pollinationsModel)
-                                                "llm7" -> onTestLlm7()
-                                                "ovh" -> onTestOvh(ovhModel)
-                                                else -> EmochiRepository.ProviderTestResult(false, false, "Desteklenmiyor")
+                                            try {
+                                                val res = when (spec.id) {
+                                                    "pollinations" -> onTestPollinations(pollinationsModel)
+                                                    "llm7" -> onTestLlm7()
+                                                    "ovh" -> onTestOvh(ovhModel)
+                                                    else -> EmochiRepository.ProviderTestResult(false, false, "Desteklenmiyor")
+                                                }
+                                                testResults = testResults + (spec.id to res)
+                                            } catch (ce: kotlinx.coroutines.CancellationException) {
+                                                throw ce
+                                            } catch (e: Exception) {
+                                                testResults = testResults + (spec.id to EmochiRepository.ProviderTestResult(false, false, e.message ?: "Bağlantı testi başarısız"))
+                                            } finally {
+                                                testingId = null
                                             }
-                                            testResults = testResults + (spec.id to res)
-                                            testingId = null
                                         }
                                     },
                                     modifier = Modifier.testTag("free_provider_test_${spec.id}")

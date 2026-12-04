@@ -251,10 +251,11 @@ object ChatExporter {
             type = format.mimeType
             putExtra(Intent.EXTRA_STREAM, uri)
             putExtra(Intent.EXTRA_SUBJECT, "Emochi — $displayTitle sohbeti")
+            clipData = android.content.ClipData.newRawUri(displayTitle, uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         context.startActivity(Intent.createChooser(shareIntent, "Sohbeti Paylaş").apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
         })
         return file
     }
@@ -297,10 +298,11 @@ object ChatExporter {
             type = "application/json"
             putExtra(Intent.EXTRA_STREAM, uri)
             putExtra(Intent.EXTRA_SUBJECT, subject)
+            clipData = android.content.ClipData.newRawUri(subject, uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         context.startActivity(Intent.createChooser(shareIntent, chooserTitle).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
         })
         return file
     }
@@ -322,7 +324,7 @@ object ChatExporter {
         out.write("═══════════════════════════════════════\n\n")
 
         for (msg in messages) {
-            val sender = if (msg.role == "assistant") displayTitle else userLabel
+            val sender = if (msg.role == "assistant") msg.speakerName.ifBlank { displayTitle } else userLabel
             val time = fmt.format(Date(msg.timestamp))
             val starPrefix = if (msg.isStarred) "★ " else ""
             out.write("[$time] $starPrefix$sender\n")
@@ -350,7 +352,7 @@ object ChatExporter {
         out.write("\n---\n\n")
 
         for (msg in messages) {
-            val sender = if (msg.role == "assistant") displayTitle else userLabel
+            val sender = if (msg.role == "assistant") msg.speakerName.ifBlank { displayTitle } else userLabel
             val time = fmt.format(Date(msg.timestamp))
             val starMark = if (msg.isStarred) " ★" else ""
             val reactionMark = if (msg.reaction.isNotBlank()) " · ${msg.reaction}" else ""
@@ -394,6 +396,7 @@ object ChatExporter {
             val obj = JSONObject()
             obj.put("id", msg.id)
             obj.put("role", msg.role)
+            if (msg.speakerName.isNotBlank()) obj.put("speakerName", msg.speakerName)
             obj.put("text", EmochiRepository.cleanEmotionTags(msg.text))
             obj.put("timestamp", msg.timestamp)
             obj.put("timestampFormatted", fmt.format(Date(msg.timestamp)))

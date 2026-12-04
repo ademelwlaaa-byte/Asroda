@@ -97,7 +97,7 @@ object SceneImageGenerator {
             worldAtmosphere,
             sceneTime,
             messageText.take(360)
-        ).joinToString(" ").lowercase(Locale.ROOT)
+        ).joinToString(" ").lowercase(Locale.forLanguageTag("tr-TR")).replace("\u0307", "")
 
         val settingKeywords = mutableListOf<String>()
         val trEnMappings = listOf(
@@ -216,7 +216,7 @@ object SceneImageGenerator {
         val timeShifted = previousSceneTime.isNotBlank() &&
             currentSceneTime.isNotBlank() &&
             !previousSceneTime.equals(currentSceneTime, ignoreCase = true)
-        val lower = latestAssistantText.lowercase(Locale.ROOT)
+        val lower = latestAssistantText.lowercase(Locale.forLanguageTag("tr-TR")).replace("\u0307", "")
         val locationTransitionCues = listOf(
             "vardılar", "girdiler", "kapıdan içeri", "yeni bir mekan", "gökyüzü karardı",
             "fırtına koptu", "şafak söktü", "gece çöktü", "salona adım", "ormana doğru",
@@ -298,17 +298,44 @@ object SceneImageGenerator {
         )
     }
 
-    private fun downloadBytes(url: String): ByteArray? {
+    private suspend fun downloadBytes(url: String): ByteArray? = kotlinx.coroutines.suspendCancellableCoroutine { cont ->
         val request = Request.Builder()
             .url(url)
             .header("User-Agent", "Asroda-Android/1.0")
             .header("Accept", "image/*")
             .get()
             .build()
-        defaultHttpClient.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) return null
-            return response.body?.bytes()
+        val call = defaultHttpClient.newCall(request)
+        cont.invokeOnCancellation {
+            try { call.cancel() } catch (_: Throwable) {}
         }
+        call.enqueue(object : okhttp3.Callback {
+            override fun onFailure(call: okhttp3.Call, e: java.io.IOException) {
+                if (cont.isActive) {
+                    cont.resumeWith(Result.failure(e))
+                }
+            }
+
+            override fun onResponse(call: okhttp3.Call, response: okhttp3.Response) {
+                response.use { resp ->
+                    if (!resp.isSuccessful) {
+                        if (cont.isActive) cont.resumeWith(Result.success(null))
+                        return
+                    }
+                    val contentType = resp.header("Content-Type")?.lowercase(Locale.ROOT).orEmpty()
+                    if (contentType.isNotBlank() && !contentType.startsWith("image/")) {
+                        if (cont.isActive) cont.resumeWith(Result.success(null))
+                        return
+                    }
+                    val bytes = try {
+                        resp.body?.bytes()
+                    } catch (_: Exception) {
+                        null
+                    }
+                    if (cont.isActive) cont.resumeWith(Result.success(bytes))
+                }
+            }
+        })
     }
 
     /**

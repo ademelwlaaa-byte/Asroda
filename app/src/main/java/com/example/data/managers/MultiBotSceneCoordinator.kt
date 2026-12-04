@@ -129,17 +129,19 @@ object MultiBotSceneCoordinator {
         participants: List<BotEntity>
     ): List<BotEntity> {
         if (!userMessageText.contains("@")) return emptyList()
-        val lowerText = userMessageText.lowercase(Locale.ROOT)
+        val trLocale = Locale.forLanguageTag("tr-TR")
+        val lowerText = userMessageText.lowercase(trLocale).replace("\u0307", "")
         val matches = mutableListOf<Pair<Int, BotEntity>>()
 
         for (bot in participants) {
             val fullName = bot.aiName.trim().ifBlank { bot.universeName.trim() }
             if (fullName.isBlank()) continue
+            val normalizedName = fullName.lowercase(trLocale).replace("\u0307", "")
             val candidates = buildList {
-                add(fullName.lowercase(Locale.ROOT))
-                val firstToken = fullName.split(Regex("\\s+")).firstOrNull().orEmpty().lowercase(Locale.ROOT)
+                add(normalizedName)
+                val firstToken = normalizedName.split(Regex("\\s+")).firstOrNull().orEmpty()
                 if (firstToken.length >= 2) add(firstToken)
-                val compact = fullName.replace(Regex("\\s+"), "").lowercase(Locale.ROOT)
+                val compact = normalizedName.replace(Regex("\\s+"), "")
                 if (compact.length >= 2) add(compact)
             }.distinct()
 

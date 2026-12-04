@@ -65,7 +65,16 @@ class MemoryVaultCoordinator(
         maxTokens: Int,
         timeoutMs: Long
     ) -> String,
-    private val finalizeTurnRollbackSnapshot: suspend (botId: String, messageId: String) -> Unit
+    private val finalizeTurnRollbackSnapshot: suspend (botId: String, messageId: String) -> Unit,
+    private val consumeLayer1TimeUpdateFlag: (botId: String) -> Boolean = { false },
+    private val getTurnsSinceLastTimeChange: (botId: String) -> Int = { 0 },
+    private val recordNoTimeChangeTurn: (botId: String) -> Int = { 0 },
+    private val applyHybridTimeUpdate: suspend (
+        botId: String,
+        deltaDays: Int,
+        newSceneTime: String?,
+        sourceMessageId: String?
+    ) -> Boolean = { _, _, _, _ -> false }
 ) {
     private val botDao = db.botDao()
     private val messageDao = db.messageDao()
@@ -1197,6 +1206,7 @@ class MemoryVaultCoordinator(
                 sameStoryDayEventCount = sameDayCount
             )
             if (!gate.allowed) {
+                android.util.Log.d("AsrodaMemory", "[LIVING_GATE_SKIP] bot=$botId title='$title' salience=$salience reason=${gate.reason}")
                 return@withContext false
             }
         }
@@ -1289,7 +1299,20 @@ class MemoryVaultCoordinator(
             )
 
         val explicitOverride = !isOocTurn && MemoryEngine.hasExplicitUserOverrideIntent(latestUserMsg)
-        if (isOocTurn || (!explicitOverride && !MemoryEngine.shouldExtractMemoriesForTurn(latestUserMsg, latestAiReply, isOocMeta = isOocTurn))) {
+        val shouldExtractMem = !isOocTurn && (explicitOverride || MemoryEngine.shouldExtractMemoriesForTurn(latestUserMsg, latestAiReply, isOocMeta = isOocTurn))
+        val wasTimeUpdatedByLayer1 = consumeLayer1TimeUpdateFlag(bot.id)
+        val staleTurnsInSameScene = getTurnsSinceLastTimeChange(bot.id)
+        val shouldAnalyzeTime = !isOocTurn && !wasTimeUpdatedByLayer1
+        val combinedTurnTextForTime = "$latestUserMsg\n$latestAiReply"
+        val needsTimeOnlyUtilityCall = shouldAnalyzeTime && (
+            staleTurnsInSameScene >= com.example.data.repository.TimePerceptionEngine.STALE_SCENE_TURN_THRESHOLD ||
+                com.example.data.repository.TimePerceptionEngine.containsPotentialTimeCue(combinedTurnTextForTime)
+            )
+        android.util.Log.d(
+            "AsrodaMemory",
+            "[GATE] bot=${bot.id} ooc=$isOocTurn explicit=$explicitOverride extractMem=$shouldExtractMem extractCast=$shouldExtractCast analyzeTime=$shouldAnalyzeTime timeOnly=$needsTimeOnlyUtilityCall staleTurns=$staleTurnsInSameScene userLen=${latestUserMsg.length} aiLen=${latestAiReply.length}"
+        )
+        if (!shouldExtractMem && !needsTimeOnlyUtilityCall) {
             if (shouldExtractCast && shouldCommit()) {
                 try {
                     val blacklistedDb = managers.castMemberManager.getBlacklistedAliasTokensForBot(bot.id)
@@ -1324,6 +1347,9 @@ class MemoryVaultCoordinator(
                 } catch (ce: CancellationException) {
                     throw ce
                 } catch (_: Exception) {}
+            }
+            if (shouldAnalyzeTime && shouldCommit()) {
+                recordNoTimeChangeTurn(bot.id)
             }
             return@withContext EmochiRepository.MemoryCommitSummary(deletedFactsCount = implicitArchived)
         }
@@ -1365,12 +1391,33 @@ class MemoryVaultCoordinator(
             "$who: ${m.text.take(360)}"
         }
 
+        val timeSectionNumber = if (shouldExtractCast) 6 else 5
+        val timePromptBlock = if (shouldAnalyzeTime) """
+$timeSectionNumber) "time_update" (Bağlamsal Hikâye Zamanı ve Vakit Analizi — Sıfır Ek Çağrı):
+   - Mevcut hikâye zamanına, son kullanıcı mesajına ve son AI yanıtına göre sahnede GERÇEK bir vakit veya gün ilerlemesi olup olmadığını değerlendir.
+   - KURAL 1 (Gerçek Sahne Geçişini Yakala): Açıkça "ertesi gün" yazmasa bile "güneş ufukta kaybolurken sokak lambaları yandı", "kahvaltı masasını topladılar", "gece boyunca süren fırtına dinip ilk ışıklar vurduğunda" gibi doğal edebi ipuçlarından vaktin (Sabah|Öğle|Öğleden Sonra|Akşam|Gece|Gece Yarısı) ve gerekiyorsa günün ilerlediğini yakala.
+   - KURAL 2 (Flashback / Anı Koruması): "Yıllar önce o gece...", "Geçen yaz...", "Çocukken...", "Dün gece ne olmuştu hatırlıyor musun?", "Rüyasında..." gibi geçmişe atıf yapan ifadelerde changed=false, is_flashback_or_plan=true dön; takvimi ASLA ilerletme.
+   - KURAL 3 (Gelecek Planı / Söz Koruması): "Yarın buluşalım", "Haftaya gideriz", "Akşam seni ararım", "Ertesi sabah konuşuruz" gibi henüz gerçekleşmemiş niyet/planlarda changed=false, is_flashback_or_plan=true dön.
+   - KURAL 4 (Aynı Sahne İstikrarı): Sahne aynı mekânda ve aynı vakitte normal diyalogla sürüyorsa changed=false dön; her mesajda gereksiz yere vakti zıplatma.
+   - KURAL 5 (Geriye Gitme Yasağı): Kullanıcı açıkça "*2 saat öncesine dön*" gibi meta komut vermedikçe vakti geriye sarma. Mevcut vakit Gece veya Gece Yarısı iken Sabah olduysa days_passed en az 1 olmalıdır.
+""" else ""
+
+        val timeSchemaSnippet = if (shouldAnalyzeTime) {
+            ""","time_update":{"changed":false,"days_passed":0,"new_scene_time":null,"reason":"","is_flashback_or_plan":false}"""
+        } else ""
+
+        val jsonSchemaExample = if (shouldExtractCast) {
+            """{"vault_ops":[],"living_memory":null,"relations":[{"s":"Aiden","p":"kardeşi","o":"Mira"}],"cast_updates":[{"old_name":"Ali","new_name":"Ali Yılmaz","role":"mühendis","age":28}],"cast_new":[{"name":"Kadir","is_person":true,"aliases":["yaşlı saatçi"],"role":"saat ustası","relation":"mahalle tanıdığı","age":62,"in_scene":true}],"rejected":[]$timeSchemaSnippet}"""
+        } else {
+            """{"vault_ops":[],"living_memory":null,"relations":[],"cast_updates":[]$timeSchemaSnippet}"""
+        }
+
         val systemPrompt = """
-Sen Asroda'nın İki Katmanlı Bellek Küratörü (Görünür Neural Vault + Gizli Arka Plan RAG), Seçici Anı Mimarı ve Karakter Kadrosu Koordinatörüsün.
+Sen Asroda'nın İki Katmanlı Bellek Küratörü (Görünür Neural Vault + Gizli Arka Plan RAG), Seçici Anı Mimarı, Karakter Kadrosu Koordinatörü ve Hikâye Zamanı Analistisin.
 Yalnızca GEÇERLİ tek JSON nesnesi üret; markdown, kod bloğu veya ek açıklama YAZMA.
 
 ZORUNLU DİL & SADAKAT KURALI (%100 TÜRKÇE):
-- JSON şema anahtarları dışındaki TÜM metin değerleri (key, value, title, emotion, narrative, inner_thought, p/relation, role) KESİNLİKLE %100 DOĞAL VE AKICI TÜRKÇE yazılmalıdır!
+- JSON şema anahtarları dışındaki TÜM metin değerleri (key, value, title, emotion, narrative, inner_thought, p/relation, role, reason) KESİNLİKLE %100 DOĞAL VE AKICI TÜRKÇE yazılmalıdır!
 - Tek bir İngilizce cümle, İngilizce başlık veya İngilizce duygu/rol etiketi yazmak KESİNLİKLE YASAKTIR! Yalnızca karakterlerin kendi özel adları (ör. Natasha, Tony Stark) olduğu gibi kalır.
 - METNE SADAKAT: Metinde açıkça geçmeyen hiçbir bilgiyi varsayma, abartma veya değiştirme.
 
@@ -1378,20 +1425,20 @@ ZORUNLU DİL & SADAKAT KURALI (%100 TÜRKÇE):
    - Mevcut görünür Neural Vault kayıtlarını [#ID] biçiminde görürsün. ★ işaretli kayıtlar KULLANICI KİLİTLİDİR; kullanıcı bu turda açıkça değiştir/unut/sil demedikçe ★ kayıtlara dokunma.
    - KURAL 1 (ASLA KAYDETME / DISCARD — importance 1-2):
      * KULLANICI MESAJLARINI HAM HALİYLE ASLA KAYDETME! ("Kullanıcı merhaba dedi", soru cümleleri, sohbet dolgu sözleri, rutin jestler: "elini masaya koydu", "derin nefes aldı", "gülümsedi") KESİNLİKLE KAYDEDİLMEZ!
-   - KURAL 2 (NEURAL VAULT = YALNIZCA KALICI & ÖNEMLİ BİLGİLER — tier="core" veya "arc", importance: 7-10):
-     * Görünür Neural Vault'a SADECE hikâyeyi şekillendiren kalıcı/yüksek önemli olgular girer: kimlik, soyadı, sırlar, verilen sözler, büyük ilişki değişimleri, kalıcı yetenekler/güçler, hayati görevler, kalıcı yaralar, kritik itiraflar.
-     * Özlü, 3. tekil şahıs, temiz Türkçe olgusal cümle yaz (asla ham diyalog kopyalama!).
-     * ÇOKLU DEĞERLİ ALANLARDA (güç/yetenek, sır, söz, alerji, eşya, travma, hedef, hobi) yeni bir kayıt eklerken farklı mevcut kaydı ezme veya silme; ayrı "add" olarak ekle!
-   - KURAL 3 (GİZLİ ARKA PLAN RAG — tier="ephemeral", importance: 3-6):
-     * Yenen yemek, giyilen kıyafet, anlık mekân/hava, küçük ipuçları, orta seviye sahne detaylarını tier="ephemeral" ve importance=4-6 ile ver; uygulama bunları kullanıcıyı boğmadan GİZLİ ARKA PLAN RAG hafızasına yazar (Neural Vault'a koymaz!).
-   - KURAL 4 (DEĞİŞEN TEK-DEĞERLİ OLAYLARI GÜNCELLE VEYA SİL!):
-     * Mevcut [#ID] kaydındaki tek-değerli bir durum değiştiyse (ör. konum değişti, yara iyileşti, kavga bitti, ilişki ilerledi, plan iptal oldu) YENİ KAYIT EKLEME; mutlaka {"op":"update","id":19,"new_value":"güncel Türkçe durum","reason":"durum değişti"} veya artık geçersizse {"op":"delete","id":24,"reason":"artık geçersiz"} kullan!
-   - {"op":"add","subject":"...","key":"1-3 Türkçe kelime","value":"özlü Türkçe olgusal bilgi","confidence":"certain","tier":"ephemeral|arc|core","ttl_days":5,"importance":8}
-   - Zaten kayıtlı olan veya Kanal A'da yapılmış işlemi ASLA tekrarlama; değişiklik yoksa [] bırak.
+    - KURAL 2 (NEURAL VAULT = YALNIZCA KALICI & ÖNEMLİ BİLGİLER — tier="core" veya "arc", importance: 6-10):
+      * Görünür Neural Vault'a SADECE hikâyeyi şekillendiren kalıcı/yüksek önemli olgular girer: kimlik, soyadı, yaş, şehir, alerji, tercih, sırlar, verilen sözler, büyük ilişki değişimleri, kalıcı yetenekler/güçler, hayati görevler, kalıcı yaralar, kritik itiraflar.
+      * Özlü, 3. tekil şahıs, temiz Türkçe olgusal cümle yaz (asla ham diyalog kopyalama!).
+      * ÇOKLU DEĞERLİ ALANLARDA (güç/yetenek, sır, söz, alerji, eşya, travma, hedef, hobi) yeni bir kayıt eklerken farklı mevcut kaydı ezme veya silme; ayrı "add" olarak ekle!
+    - KURAL 3 (GİZLİ ARKA PLAN RAG — tier="ephemeral", importance: 3-5):
+      * Yenen yemek, giyilen kıyafet, anlık mekân/hava, küçük ipuçları, orta seviye sahne detaylarını tier="ephemeral" ve importance=3-5 ile ver; uygulama bunları kullanıcıyı boğmadan GİZLİ ARKA PLAN RAG hafızasına yazar (Neural Vault'a koymaz!).
+    - KURAL 4 (DEĞİŞEN TEK-DEĞERLİ OLAYLARI GÜNCELLE VEYA SİL!):
+      * Mevcut [#ID] kaydındaki tek-değerli bir durum değiştiyse (ör. konum değişti, yara iyileşti, kavga bitti, ilişki ilerledi, plan iptal oldu) YENİ KAYIT EKLEME; mutlaka {"op":"update","id":19,"new_value":"güncel Türkçe durum","reason":"durum değişti"} veya artık geçersizse {"op":"delete","id":24,"reason":"artık geçersiz"} kullan!
+    - {"op":"add","subject":"...","key":"1-3 Türkçe kelime","value":"özlü Türkçe olgusal bilgi","confidence":"certain","tier":"ephemeral|arc|core","ttl_days":5,"importance":8}
+    - Zaten kayıtlı olan veya Kanal A'da yapılmış işlemi ASLA tekrarlama; değişiklik yoksa [] bırak.
 
 2) "living_memory" (Yaşanan Anılar — DENGELİ SEÇİCİLİK):
-   - KÜÇÜK SOHBETİ ATLA (null döndür): selamlaşma, "evet/tamam/devam et", rutin yürüyüş/yemek, önemsiz jestler ve tekrar eden sahneler için null döndür.
-   - ANLAMLI ANLARI KAÇIRMA (salience >= 7): duygusal itiraf, ilk güven/bağlanma anı, sır paylaşımı, kritik yemin/söz, büyük kavga/barışma, ilk öpücük/sarılma, kalıcı karar, ihanet veya hikâyede yön değiştiren sahneleri MUTLAKA kaydet!
+   - Küçük sohbeti, rutin selamlaşmayı, önemsiz yürüyüş/jestleri atla (null döndür).
+   - Duygusal itiraf, ilk güven/bağlanma anı, sır paylaşımı, kritik yemin/söz, büyük kavga/barışma, ilk öpücük/sarılma, kalıcı karar, ihanet veya hikâyede yön değiştiren sahneleri (salience >= 7) MUTLAKA kaydet!
    - ASLA sohbetten kopyala-yapıştır yapma; sahneyi karakterin kendi gözünden 2-4 akıcı edebi TÜRKÇE cümleyle özetle.
    - "pov_character": Bu sahnede duygusal olarak EN ÇOK etkilenen karakter ($userChar, $aiChar veya yan karakter).
    - "title": 2-5 kelimelik vurucu TÜRKÇE anı başlığı (ör. "Çatıdaki Büyük Yemin").
@@ -1404,16 +1451,30 @@ ZORUNLU DİL & SADAKAT KURALI (%100 TÜRKÇE):
 4) "cast_updates" (Mevcut Yan Karakter Soyadı / Rol / Yaş Güncelleme — Her Zaman Aktif):
    - Mevcut bir karakterin soyadı, tam adı, mesleği/rolü, yaşı veya kullanıcıyla ilişkisi yeni ortaya çıktıysa ekle: {"old_name":"Ali","new_name":"Ali Yılmaz","role":"mühendis","age":28,"relation":"arkadaş","description":"..."}. Yoksa [] bırak.
 ${if (shouldExtractCast) """
-5) "cast" & "rejected" (Birleşik Yeni Yan Karakter Çıkarımı — Ekstra API Çağrısı Yok):
-   - Sahnede yeni geçen veya dolaylı tanıtılan gerçek ÖZEL İSİMLİ İNSAN/VARLIK yan karakterlerini "cast" dizisine al (ana bot $aiChar ve kullanıcı $userChar HARİÇ). role ve relation alanları %100 TÜRKÇE olsun.
-   - İsimsiz figüranları ("garson", "zorba çocuk") ve yer/mekân/kavram yanlış pozitiflerini ("Galata", "Manhattan", "Karanlık") "rejected" dizisine koy.
-""" else ""}
+5) "cast_new" & "rejected" (Birleşik Yeni Yan Karakter Çıkarımı — Ekstra API Çağrısı Yok):
+   - Sahnede gerçek rolü olan, diyaloğa giren veya hikâye için önemli ÖZEL İSİMLİ YAN KARAKTERLERİ "cast_new" dizisine al (ana bot $aiChar ve kullanıcı $userChar HARİÇ). role ve relation alanları %100 TÜRKÇE olsun.
+   - İsimsiz figüranları ("garson", "taksici", "şoför", "koruma", "bekçi", "polis", "müşteri", "adam", "kadın", "çocuk"), ünlü/tarihi benzetmeleri ("Einstein gibi", "Messi gibi"), uzak anekdotlardaki önemsiz isimleri ve yer/mekân adlarını KESİNLİKLE "cast_new" içine EKLEME; "rejected" dizisine koy.
+""" else ""}$timePromptBlock
 JSON ŞEMASI:
-${if (shouldExtractCast) """{"vault_ops":[],"living_memory":null,"relations":[{"s":"Aiden","p":"kardeşi","o":"Mira"}],"cast_updates":[{"old_name":"Ali","new_name":"Ali Yılmaz","role":"mühendis","age":28}],"cast":[{"name":"Kadir","is_person":true,"aliases":["yaşlı saatçi"],"role":"saat ustası","relation":"mahalle tanıdığı","age":62,"in_scene":true}],"rejected":[]}""" else """{"vault_ops":[],"living_memory":null,"relations":[],"cast_updates":[]}"""}
+$jsonSchemaExample
         """.trimIndent()
 
+        val formattedCalDate = if (bot.hasExplicitStoryDate && bot.storyCalendarDate.isNotBlank()) {
+            com.example.data.repository.TimePerceptionEngine.formatStoryCalendarDateTurkish(bot.storyCalendarDate)
+        } else ""
+        val prettyCurrentScene = com.example.data.repository.TimePerceptionEngine.prettySceneTime(bot.sceneTime)
+            .ifBlank { "Belirtilmedi" }
+        val currentStoryTimeLine = buildString {
+            append("Gün ${bot.storyDayCounter}")
+            if (formattedCalDate.isNotBlank()) append(" | $formattedCalDate")
+            append(" | Vakit: $prettyCurrentScene")
+        }
+        val staleSceneHintLine = if (shouldAnalyzeTime && staleTurnsInSameScene >= com.example.data.repository.TimePerceptionEngine.STALE_SCENE_TURN_THRESHOLD) {
+            "\nUZUN SAHNE NOTU: Bu vakitte $staleTurnsInSameScene turdur kesintisiz sohbet sürüyor; sahne akışına uygunsa vaktin bir sonraki dilime geçip geçmediğini değerlendir."
+        } else ""
+
         val userPrompt = """
-HİKÂYE GÜNÜ: Gün #${bot.storyDayCounter}
+MEVCUT HİKÂYE ZAMANI: $currentStoryTimeLine$staleSceneHintLine
 SAHNEDEKİ KARAKTERLER: ${knownCastNames.joinToString(", ")}
 
 MEVCUT NEURAL VAULT ([#ID] ile güncelle/sil; ★ kilitli):
@@ -1427,30 +1488,107 @@ $userChar: ${latestUserMsg.take(650)}
 $aiChar: ${latestAiReply.take(850)}
         """.trimIndent()
 
+        val totalMsgCount = try { messageDao.getMessagesForBotList(bot.id).size } catch (ce: CancellationException) { throw ce } catch (_: Exception) { recentMessages.size }
+
+        suspend fun runLayer3DeterministicTimeFallback(sourceTag: String) {
+            if (!shouldAnalyzeTime || !shouldCommit()) return
+            try {
+                val deterministic = com.example.data.repository.TimePerceptionEngine.parseStoryTimeAdvance(
+                    narrativeText = combinedTurnTextForTime,
+                    currentSceneTime = bot.sceneTime,
+                    userMessageText = latestUserMsg,
+                    allowNarrativeFallback = true
+                )
+                if ((deterministic.daysToAdvance > 0 || deterministic.newSceneTime != null) && shouldCommit()) {
+                    val applied = applyHybridTimeUpdate(
+                        bot.id,
+                        deterministic.daysToAdvance,
+                        deterministic.newSceneTime,
+                        sourceMessageId
+                    )
+                    android.util.Log.d(
+                        "AsrodaTime",
+                        "[LAYER3_FALLBACK] bot=${bot.id} src=$sourceTag days=${deterministic.daysToAdvance} scene=${deterministic.newSceneTime} applied=$applied"
+                    )
+                    if (!applied) recordNoTimeChangeTurn(bot.id)
+                } else {
+                    recordNoTimeChangeTurn(bot.id)
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Exception) {
+                recordNoTimeChangeTurn(bot.id)
+            }
+        }
+
+        suspend fun runLocalRuleBasedFallback(reason: String): EmochiRepository.MemoryCommitSummary {
+            val localFacts = MemoryEngine.extractLocalRuleBasedFacts(latestUserMsg, userChar)
+            var fallbackAdded = 0
+            for (lf in localFacts) {
+                if (!shouldCommit()) break
+                try {
+                    val ok = upsertNeuralVaultFact(
+                        botId = bot.id,
+                        subject = lf.subject,
+                        key = lf.key,
+                        value = lf.value,
+                        confidence = "certain",
+                        isBotSaved = true,
+                        apiKey = getBuildConfigKey(),
+                        explicitUserOverride = explicitOverride,
+                        tier = lf.tier,
+                        ttlDays = 0,
+                        importance = lf.importance,
+                        storyDay = bot.storyDayCounter,
+                        currentMessageCount = totalMsgCount,
+                        rawUserText = latestUserMsg
+                    )
+                    if (ok) fallbackAdded++
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Exception) {}
+            }
+            runLayer3DeterministicTimeFallback(reason)
+            android.util.Log.d(
+                "AsrodaMemory",
+                "[FALLBACK] bot=${bot.id} reason=$reason candidates=${localFacts.size} saved=$fallbackAdded"
+            )
+            sourceMessageId?.let { if (shouldCommit()) finalizeTurnRollbackSnapshot(bot.id, it) }
+            return EmochiRepository.MemoryCommitSummary(
+                savedFactsCount = fallbackAdded,
+                deletedFactsCount = implicitArchived
+            )
+        }
+
         val rawResponse = try {
             callUtilityLlm(
                 settings,
                 systemPrompt,
                 userPrompt,
                 bot.id,
-                560,
-                7500L
+                if (shouldAnalyzeTime) 740 else 620,
+                8000L
             )
         } catch (ce: CancellationException) {
             throw ce
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            android.util.Log.d("AsrodaMemory", "[UTILITY_ERR] bot=${bot.id} err=${e.message}")
             ""
         }
 
+        android.util.Log.d(
+            "AsrodaMemory",
+            "[UTILITY_RAW] bot=${bot.id} len=${rawResponse.length} preview=${rawResponse.replace('\n', ' ').take(160)}"
+        )
+
         if (rawResponse.isBlank()) {
-            sourceMessageId?.let { if (shouldCommit()) finalizeTurnRollbackSnapshot(bot.id, it) }
-            return@withContext EmochiRepository.MemoryCommitSummary(deletedFactsCount = implicitArchived)
+            return@withContext runLocalRuleBasedFallback("utility_blank_or_error")
         }
 
         val jsonObj = parseRobustJsonObject(rawResponse)
         if (jsonObj == null) {
-            sourceMessageId?.let { if (shouldCommit()) finalizeTurnRollbackSnapshot(bot.id, it) }
-            return@withContext EmochiRepository.MemoryCommitSummary(deletedFactsCount = implicitArchived)
+            android.util.Log.d("AsrodaMemory", "[PARSE_FAIL] bot=${bot.id} raw=${rawResponse.take(220)}")
+            return@withContext runLocalRuleBasedFallback("json_parse_failed")
         }
 
         if (!shouldCommit()) {
@@ -1460,198 +1598,238 @@ $aiChar: ${latestAiReply.take(850)}
         var addedFacts = 0
         var updatedFacts = 0
         var deletedFacts = implicitArchived
-        val totalMsgCount = try { messageDao.getMessagesForBotList(bot.id).size } catch (ce: CancellationException) { throw ce } catch (_: Exception) { recentMessages.size }
+        var hiddenRagAdded = 0
 
-        val opsArr = jsonObj.optJSONArray("vault_ops")
-        if (opsArr != null) {
-            val limit = minOf(opsArr.length(), 6)
-            for (i in 0 until limit) {
-                val opObj = opsArr.optJSONObject(i) ?: continue
-                when (opObj.optString("op", "").lowercase(Locale.ROOT).trim()) {
-                    "add", "save", "insert" -> {
-                        val subj = opObj.optString("subject", "").trim().ifBlank { userChar }
-                        val k = opObj.optString("key", "").trim()
-                        val v = opObj.optString("value", "").ifBlank { opObj.optString("content", "") }.trim()
-                        val conf = opObj.optString("confidence", "certain").trim().ifBlank { "certain" }
-                        val rawTier = opObj.optString("tier", "").trim()
-                        val importance = opObj.optInt("importance", 6)
-                        val ttlDays = opObj.optInt("ttl_days", 0)
-                        val parsedTier = if (rawTier.isNotBlank()) {
-                            MemoryTier.fromRaw(rawTier)
-                        } else {
-                            when {
-                                importance <= 2 -> MemoryTier.DISCARD
-                                importance in 3..6 -> MemoryTier.EPHEMERAL
-                                else -> MemoryTier.CORE
-                            }
-                        }
-                        if (v.length >= 4 && parsedTier != MemoryTier.DISCARD && importance > 2) {
-                            val resolvedKey = k.ifBlank { MemoryEngine.inferFactKey(v) }
-                            if (MemoryEngine.shouldRouteToHiddenRag(parsedTier, importance, isUserExplicit = false)) {
-                                saveHiddenRagFragment(
-                                    botId = bot.id,
-                                    content = "$subj ($resolvedKey): $v",
-                                    category = if (parsedTier == MemoryTier.EPHEMERAL) "RAG_EPHEMERAL" else "RAG_CONTEXT",
-                                    rawUserText = latestUserMsg
-                                )
-                            } else {
-                                val ok = upsertNeuralVaultFact(
-                                    botId = bot.id,
-                                    subject = subj,
-                                    key = resolvedKey,
-                                    value = v,
-                                    confidence = conf,
-                                    isBotSaved = true,
-                                    apiKey = getBuildConfigKey(),
-                                    explicitUserOverride = explicitOverride,
-                                    tier = parsedTier,
-                                    ttlDays = ttlDays,
-                                    importance = importance,
-                                    storyDay = bot.storyDayCounter,
-                                    currentMessageCount = totalMsgCount,
-                                    rawUserText = latestUserMsg
-                                )
-                                if (ok) addedFacts++
-                            }
-                        }
-                    }
-                    "update", "edit" -> {
-                        val idRaw = opObj.opt("id")?.toString()?.trim().orEmpty()
-                            .ifBlank { opObj.optString("memoryId", "").trim() }
-                        val newVal = opObj.optString("new_value", "").ifBlank { opObj.optString("newContent", "") }.trim()
-                        val reason = opObj.optString("reason", "").trim()
-                        if (idRaw.isNotBlank() && newVal.length >= 2) {
-                            val ok = aiUpdateNeuralVaultFact(
-                                botId = bot.id,
-                                rawTarget = idRaw,
-                                newValue = newVal,
-                                reason = reason,
-                                explicitUserOverride = explicitOverride
-                            )
-                            if (ok) updatedFacts++
-                        }
-                    }
-                    "delete", "remove", "archive" -> {
-                        val idRaw = opObj.opt("id")?.toString()?.trim().orEmpty()
-                            .ifBlank { opObj.optString("memoryId", "").trim() }
-                        val reason = opObj.optString("reason", "").trim()
-                        if (idRaw.isNotBlank()) {
-                            val ok = aiDeleteNeuralVaultFact(
-                                botId = bot.id,
-                                rawTarget = idRaw,
-                                reason = reason,
-                                explicitUserOverride = explicitOverride
-                            )
-                            if (ok) deletedFacts++
-                        }
-                    }
+        suspend fun processAddFactObject(fObj: JSONObject) {
+            val subj = fObj.optString("subject", "").trim().ifBlank { userChar }
+            val k = fObj.optString("key", "").ifBlank { fObj.optString("title", "") }.trim()
+            val v = fObj.optString("value", "")
+                .ifBlank { fObj.optString("content", "") }
+                .ifBlank { fObj.optString("fact", "") }
+                .ifBlank { fObj.optString("text", "") }
+                .trim()
+            val conf = fObj.optString("confidence", "certain").trim().ifBlank { "certain" }
+            val rawTier = fObj.optString("tier", "").trim()
+            val importance = optFlexibleImportance(fObj, defaultVal = 6)
+            val ttlDays = fObj.optInt("ttl_days", 0)
+            val parsedTier = if (rawTier.isNotBlank()) {
+                MemoryTier.fromRaw(rawTier)
+            } else {
+                when {
+                    importance <= 2 -> MemoryTier.DISCARD
+                    importance in 3..5 -> MemoryTier.EPHEMERAL
+                    importance in 6..7 -> MemoryTier.ARC
+                    else -> MemoryTier.CORE
+                }
+            }
+            if (v.length >= 4 && parsedTier != MemoryTier.DISCARD && importance > 2) {
+                val resolvedKey = k.ifBlank { MemoryEngine.inferFactKey(v) }
+                if (MemoryEngine.shouldRouteToHiddenRag(parsedTier, importance, isUserExplicit = false)) {
+                    saveHiddenRagFragment(
+                        botId = bot.id,
+                        content = "$subj ($resolvedKey): $v",
+                        category = if (parsedTier == MemoryTier.EPHEMERAL) "RAG_EPHEMERAL" else "RAG_CONTEXT",
+                        rawUserText = latestUserMsg
+                    )
+                    hiddenRagAdded++
+                } else {
+                    val ok = upsertNeuralVaultFact(
+                        botId = bot.id,
+                        subject = subj,
+                        key = resolvedKey,
+                        value = v,
+                        confidence = conf,
+                        isBotSaved = true,
+                        apiKey = getBuildConfigKey(),
+                        explicitUserOverride = explicitOverride,
+                        tier = parsedTier,
+                        ttlDays = ttlDays,
+                        importance = importance,
+                        storyDay = bot.storyDayCounter,
+                        currentMessageCount = totalMsgCount,
+                        rawUserText = latestUserMsg
+                    )
+                    if (ok) addedFacts++
                 }
             }
         }
 
-        val legacyFactsArr = jsonObj.optJSONArray("neural_facts")
-        if (legacyFactsArr != null) {
-            val limit = minOf(legacyFactsArr.length(), 4)
+        val opsArr = jsonObj.optJSONArray("vault_ops")
+        if (opsArr != null) {
+            val limit = minOf(opsArr.length(), 8)
             for (i in 0 until limit) {
-                val fObj = legacyFactsArr.optJSONObject(i) ?: continue
-                val subj = fObj.optString("subject", "").trim().ifBlank { userChar }
-                val k = fObj.optString("key", "").trim()
-                val v = fObj.optString("value", "").trim()
-                val conf = fObj.optString("confidence", "certain").trim().ifBlank { "certain" }
-                val rawTier = fObj.optString("tier", "").trim()
-                val importance = fObj.optInt("importance", 6)
-                val ttlDays = fObj.optInt("ttl_days", 0)
-                val parsedTier = if (rawTier.isNotBlank()) MemoryTier.fromRaw(rawTier) else if (importance < 7) MemoryTier.EPHEMERAL else MemoryTier.CORE
-                if (v.length >= 4 && parsedTier != MemoryTier.DISCARD && importance > 2) {
-                    val resolvedKey = k.ifBlank { MemoryEngine.inferFactKey(v) }
-                    if (MemoryEngine.shouldRouteToHiddenRag(parsedTier, importance, isUserExplicit = false)) {
-                        saveHiddenRagFragment(
-                            botId = bot.id,
-                            content = "$subj ($resolvedKey): $v",
-                            category = "RAG_CONTEXT",
-                            rawUserText = latestUserMsg
-                        )
-                    } else {
-                        val ok = upsertNeuralVaultFact(
-                            botId = bot.id,
-                            subject = subj,
-                            key = resolvedKey,
-                            value = v,
-                            confidence = conf,
-                            isBotSaved = true,
-                            apiKey = getBuildConfigKey(),
-                            explicitUserOverride = explicitOverride,
-                            tier = parsedTier,
-                            ttlDays = ttlDays,
-                            importance = importance,
-                            storyDay = bot.storyDayCounter,
-                            currentMessageCount = totalMsgCount,
-                            rawUserText = latestUserMsg
-                        )
-                        if (ok) addedFacts++
+                try {
+                    val opObj = opsArr.optJSONObject(i) ?: continue
+                    val opType = opObj.optString("op", "").lowercase(Locale.ROOT).trim().ifBlank { "add" }
+                    when (opType) {
+                        "add", "save", "insert" -> processAddFactObject(opObj)
+                        "update", "edit" -> {
+                            val idRaw = opObj.opt("id")?.toString()?.trim().orEmpty()
+                                .ifBlank { opObj.optString("memoryId", "").trim() }
+                            val newVal = opObj.optString("new_value", "")
+                                .ifBlank { opObj.optString("newContent", "") }
+                                .ifBlank { opObj.optString("value", "") }
+                                .trim()
+                            val reason = opObj.optString("reason", "").trim()
+                            if (idRaw.isNotBlank() && newVal.length >= 2) {
+                                val ok = aiUpdateNeuralVaultFact(
+                                    botId = bot.id,
+                                    rawTarget = idRaw,
+                                    newValue = newVal,
+                                    reason = reason,
+                                    explicitUserOverride = explicitOverride
+                                )
+                                if (ok) updatedFacts++
+                            }
+                        }
+                        "delete", "remove", "archive" -> {
+                            val idRaw = opObj.opt("id")?.toString()?.trim().orEmpty()
+                                .ifBlank { opObj.optString("memoryId", "").trim() }
+                            val reason = opObj.optString("reason", "").trim()
+                            if (idRaw.isNotBlank()) {
+                                val ok = aiDeleteNeuralVaultFact(
+                                    botId = bot.id,
+                                    rawTarget = idRaw,
+                                    reason = reason,
+                                    explicitUserOverride = explicitOverride
+                                )
+                                if (ok) deletedFacts++
+                            }
+                        }
                     }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (e: Exception) {
+                    android.util.Log.d("AsrodaMemory", "[VAULT_OP_ITEM_ERR] bot=${bot.id} idx=$i err=${e.message}")
                 }
+            }
+        }
+
+        // Tolerant fallback aliases when smaller utility models output `neural_facts`, `facts`, `memories`, or `memory_facts`
+        for (aliasKey in listOf("neural_facts", "facts", "memories", "memory_facts")) {
+            val aliasArr = jsonObj.optJSONArray(aliasKey) ?: continue
+            val limit = minOf(aliasArr.length(), 6)
+            for (i in 0 until limit) {
+                try {
+                    val fObj = aliasArr.optJSONObject(i) ?: continue
+                    processAddFactObject(fObj)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (e: Exception) {
+                    android.util.Log.d("AsrodaMemory", "[ALIAS_FACT_ERR] bot=${bot.id} key=$aliasKey idx=$i err=${e.message}")
+                }
+            }
+        }
+
+        // Supplement with local rule-based facts if user gave an explicit identity/preference fact that Utility AI missed
+        if (addedFacts == 0 && updatedFacts == 0) {
+            val localMissed = MemoryEngine.extractLocalRuleBasedFacts(latestUserMsg, userChar)
+            for (lf in localMissed) {
+                if (!shouldCommit()) break
+                try {
+                    val ok = upsertNeuralVaultFact(
+                        botId = bot.id,
+                        subject = lf.subject,
+                        key = lf.key,
+                        value = lf.value,
+                        confidence = "certain",
+                        isBotSaved = true,
+                        apiKey = getBuildConfigKey(),
+                        explicitUserOverride = explicitOverride,
+                        tier = lf.tier,
+                        ttlDays = 0,
+                        importance = lf.importance,
+                        storyDay = bot.storyDayCounter,
+                        currentMessageCount = totalMsgCount,
+                        rawUserText = latestUserMsg
+                    )
+                    if (ok) addedFacts++
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Exception) {}
             }
         }
 
         var savedMemoryPov: String? = null
         var savedMemoryTitle: String? = null
         val memObj = jsonObj.optJSONObject("living_memory")
+            ?: jsonObj.optJSONObject("memory_event")
+            ?: jsonObj.optJSONObject("ani")
         if (memObj != null) {
-            val pov = memObj.optString("pov_character", "").trim().ifBlank { aiChar }
-            var title = memObj.optString("title", "").trim().ifBlank { "Önemli An" }
-            var emotion = TurkishLanguageGuard.normalizeTurkishEmotionTag(
-                memObj.optString("emotion", "").trim(),
-                fallback = "Derin Etki"
-            )
-            val salience = memObj.optInt("salience", 6)
-            var narrative = memObj.optString("narrative", "").trim()
-            var innerThought = memObj.optString("inner_thought", "").trim()
+            try {
+                val pov = memObj.optString("pov_character", "")
+                    .ifBlank { memObj.optString("pov", "") }
+                    .trim()
+                    .ifBlank { aiChar }
+                var title = memObj.optString("title", "")
+                    .ifBlank { memObj.optString("baslik", "") }
+                    .trim()
+                    .ifBlank { "Önemli An" }
+                var emotion = TurkishLanguageGuard.normalizeTurkishEmotionTag(
+                    memObj.optString("emotion", "").ifBlank { memObj.optString("duygu", "") }.trim(),
+                    fallback = "Derin Etki"
+                )
+                val salience = optFlexibleImportance(memObj, defaultVal = 7, keyName = "salience")
+                var narrative = memObj.optString("narrative", "")
+                    .ifBlank { memObj.optString("summary", "") }
+                    .ifBlank { memObj.optString("text", "") }
+                    .trim()
+                var innerThought = memObj.optString("inner_thought", "").trim()
 
-            if (salience >= LivingMemoryPolicy.MIN_SALIENCE && narrative.length >= 24) {
-                if (!TurkishLanguageGuard.isLivingMemoryTurkishValid(title, narrative, innerThought)) {
-                    val repaired = try {
-                        repairLivingMemoryToTurkish(
-                            settings = settings,
+                if (salience >= LivingMemoryPolicy.MIN_SALIENCE && narrative.length >= 24) {
+                    if (!TurkishLanguageGuard.isLivingMemoryTurkishValid(title, narrative, innerThought)) {
+                        val repaired = try {
+                            repairLivingMemoryToTurkish(
+                                settings = settings,
+                                botId = bot.id,
+                                title = title,
+                                emotion = emotion,
+                                narrative = narrative,
+                                innerThought = innerThought
+                            )
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (_: Exception) {
+                            null
+                        }
+                        if (repaired != null) {
+                            title = repaired.title
+                            emotion = repaired.emotionTag
+                            narrative = repaired.narrative
+                            innerThought = repaired.innerThought
+                        }
+                    }
+
+                    if (TurkishLanguageGuard.isLivingMemoryTurkishValid(title, narrative, innerThought)) {
+                        val committed = commitLivingMemory(
                             botId = bot.id,
+                            povCharacter = pov,
                             title = title,
-                            emotion = emotion,
+                            emotionTag = emotion,
+                            salience = salience,
                             narrative = narrative,
-                            innerThought = innerThought
+                            innerThought = innerThought,
+                            rawChatTexts = listOf(latestUserMsg, latestAiReply),
+                            storyDayIndex = bot.storyDayCounter,
+                            storyCalendarDateStr = bot.storyCalendarDate,
+                            isBotSaved = true,
+                            currentMessageCount = totalMsgCount
                         )
-                    } catch (ce: CancellationException) {
-                        throw ce
-                    } catch (_: Exception) {
-                        null
+                        if (committed) {
+                            savedMemoryPov = pov
+                            savedMemoryTitle = title
+                        }
                     }
-                    if (repaired != null) {
-                        title = repaired.title
-                        emotion = repaired.emotionTag
-                        narrative = repaired.narrative
-                        innerThought = repaired.innerThought
-                    }
-                }
-
-                if (TurkishLanguageGuard.isLivingMemoryTurkishValid(title, narrative, innerThought)) {
-                    val committed = commitLivingMemory(
-                        botId = bot.id,
-                        povCharacter = pov,
-                        title = title,
-                        emotionTag = emotion,
-                        salience = salience,
-                        narrative = narrative,
-                        innerThought = innerThought,
-                        rawChatTexts = listOf(latestUserMsg, latestAiReply),
-                        storyDayIndex = bot.storyDayCounter,
-                        storyCalendarDateStr = bot.storyCalendarDate,
-                        isBotSaved = true,
-                        currentMessageCount = totalMsgCount
+                } else {
+                    android.util.Log.d(
+                        "AsrodaMemory",
+                        "[LIVING_SKIP] bot=${bot.id} salience=$salience narrativeLen=${narrative.length}"
                     )
-                    if (committed) {
-                        savedMemoryPov = pov
-                        savedMemoryTitle = title
-                    }
                 }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                android.util.Log.d("AsrodaMemory", "[LIVING_ERR] bot=${bot.id} err=${e.message}")
             }
         }
 
@@ -1659,13 +1837,13 @@ $aiChar: ${latestAiReply.take(850)}
         if (relationsArr != null) {
             val relLimit = minOf(relationsArr.length(), 6)
             for (i in 0 until relLimit) {
-                val rObj = relationsArr.optJSONObject(i) ?: continue
-                val subj = rObj.optString("s", "").ifBlank { rObj.optString("source", "") }.trim()
-                val rawPred = rObj.optString("p", "").ifBlank { rObj.optString("relation", "") }.trim()
-                val pred = TurkishLanguageGuard.normalizeTurkishRelation(rawPred)
-                val obj = rObj.optString("o", "").ifBlank { rObj.optString("target", "") }.trim()
-                if (subj.length >= 2 && pred.length >= 2 && obj.length >= 2) {
-                    try {
+                try {
+                    val rObj = relationsArr.optJSONObject(i) ?: continue
+                    val subj = rObj.optString("s", "").ifBlank { rObj.optString("source", "") }.trim()
+                    val rawPred = rObj.optString("p", "").ifBlank { rObj.optString("relation", "") }.trim()
+                    val pred = TurkishLanguageGuard.normalizeTurkishRelation(rawPred)
+                    val obj = rObj.optString("o", "").ifBlank { rObj.optString("target", "") }.trim()
+                    if (subj.length >= 2 && pred.length >= 2 && obj.length >= 2) {
                         managers.worldStateManager.upsertEntityRelation(
                             botId = bot.id,
                             sourceName = subj,
@@ -1674,10 +1852,10 @@ $aiChar: ${latestAiReply.take(850)}
                             currentMessageIndex = totalMsgCount,
                             confidence = "certain"
                         )
-                    } catch (ce: CancellationException) {
-                        throw ce
-                    } catch (_: Exception) {}
-                }
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Exception) {}
             }
         }
 
@@ -1711,7 +1889,58 @@ $aiChar: ${latestAiReply.take(850)}
             } catch (_: Exception) {}
         }
 
+        if (shouldAnalyzeTime && shouldCommit()) {
+            try {
+                val parsedTimeUpdate = com.example.data.repository.TimePerceptionEngine.parseUtilityTimeUpdateJson(jsonObj)
+                if (parsedTimeUpdate != null) {
+                    if (parsedTimeUpdate.isFlashbackOrPlan || !parsedTimeUpdate.changed) {
+                        recordNoTimeChangeTurn(bot.id)
+                        android.util.Log.d(
+                            "AsrodaTime",
+                            "[LAYER2_SKIP] bot=${bot.id} flashback=${parsedTimeUpdate.isFlashbackOrPlan} reason=${parsedTimeUpdate.reason}"
+                        )
+                    } else {
+                        val validated = com.example.data.repository.TimePerceptionEngine.validateAndClampTimeAdvance(
+                            daysPassed = parsedTimeUpdate.daysPassed,
+                            rawNewSceneTime = parsedTimeUpdate.newSceneTime,
+                            currentSceneTime = bot.sceneTime,
+                            turnCombinedText = combinedTurnTextForTime,
+                            userMessageText = latestUserMsg,
+                            isFromAi = true,
+                            aiMarkedFlashbackOrPlan = parsedTimeUpdate.isFlashbackOrPlan
+                        )
+                        if ((validated.daysToAdvance > 0 || validated.newSceneTime != null) && shouldCommit()) {
+                            val applied = applyHybridTimeUpdate(
+                                bot.id,
+                                validated.daysToAdvance,
+                                validated.newSceneTime,
+                                sourceMessageId
+                            )
+                            android.util.Log.d(
+                                "AsrodaTime",
+                                "[LAYER2_COMMIT] bot=${bot.id} days=${validated.daysToAdvance} scene=${validated.newSceneTime} applied=$applied reason=${parsedTimeUpdate.reason}"
+                            )
+                            if (!applied) recordNoTimeChangeTurn(bot.id)
+                        } else {
+                            recordNoTimeChangeTurn(bot.id)
+                        }
+                    }
+                } else {
+                    runLayer3DeterministicTimeFallback("utility_omitted_time_update")
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Exception) {
+                runLayer3DeterministicTimeFallback("layer2_exception")
+            }
+        }
+
         sourceMessageId?.let { if (shouldCommit()) finalizeTurnRollbackSnapshot(bot.id, it) }
+
+        android.util.Log.d(
+            "AsrodaMemory",
+            "[COMMIT] bot=${bot.id} vaultAdd=$addedFacts vaultUpd=$updatedFacts vaultDel=$deletedFacts hiddenRag=$hiddenRagAdded livingTitle=${savedMemoryTitle ?: "none"}"
+        )
 
         EmochiRepository.MemoryCommitSummary(
             savedFactsCount = addedFacts,
@@ -1737,7 +1966,8 @@ $aiChar: ${latestAiReply.take(850)}
             aiReply = latestAiReply,
             messageIndex = recentMessages.size,
             sourceMessageId = sourceMessageId,
-            storyDayIndex = bot.storyDayCounter
+            storyDayIndex = bot.storyDayCounter,
+            storySceneTime = bot.sceneTime
         )
         return utilityAiCoordinator.enqueuePostTurnWork(
             botId = bot.id,
@@ -2300,17 +2530,59 @@ Verilen anı alanlarını %100 DOĞAL, AKICI, 1. TEKİL ŞAHIS ("Ben...") EDEBİ
         }
     }
 
+    private fun optFlexibleImportance(obj: JSONObject, defaultVal: Int, keyName: String = "importance"): Int {
+        val raw = obj.opt(keyName) ?: return defaultVal
+        return when (raw) {
+            is Number -> raw.toInt().coerceIn(1, 10)
+            is String -> {
+                val trimmed = raw.trim().lowercase(Locale.forLanguageTag("tr-TR"))
+                trimmed.toIntOrNull()?.coerceIn(1, 10)
+                    ?: trimmed.toDoubleOrNull()?.toInt()?.coerceIn(1, 10)
+                    ?: when (trimmed) {
+                        "critical", "kritik", "very_high", "çok yüksek" -> 9
+                        "high", "yüksek", "yuksek", "important", "önemli", "onemli" -> 8
+                        "medium", "moderate", "orta" -> 5
+                        "low", "düşük", "dusuk", "minor" -> 3
+                        "none", "discard", "trivial" -> 1
+                        else -> defaultVal
+                    }
+            }
+            else -> defaultVal
+        }
+    }
+
     private fun parseRobustJsonObject(raw: String): JSONObject? {
+        if (raw.isBlank()) return null
         val cleaned = raw
-            .replace(Regex("""```json\s*""", RegexOption.IGNORE_CASE), "")
+            .replace("\r\n", "\n")
+            .replace(Regex("""```(?:json)?\s*""", RegexOption.IGNORE_CASE), "")
             .replace("```", "")
+            .replace('“', '"')
+            .replace('”', '"')
             .trim()
         val firstBrace = cleaned.indexOf('{')
         val lastBrace = cleaned.lastIndexOf('}')
         if (firstBrace < 0 || lastBrace <= firstBrace) return null
         val candidate = cleaned.substring(firstBrace, lastBrace + 1)
+
+        // Attempt 1: strict parse
+        try {
+            return JSONObject(candidate)
+        } catch (_: Exception) {}
+
+        // Attempt 2: strip trailing commas before `}` / `]` and normalize raw control breaks
+        val repaired = candidate
+            .replace(Regex(""",\s*([}\]])"""), "$1")
+            .replace(Regex("""(?<!\\)\t"""), " ")
+        try {
+            return JSONObject(repaired)
+        } catch (_: Exception) {}
+
+        // Attempt 3: single-quoted keys/values recovery (for weaker open-source utility models)
+        val singleQuoteFixed = repaired
+            .replace(Regex("""'([a-zA-Z0-9_]+)'\s*:"""), "\"$1\":")
         return try {
-            JSONObject(candidate)
+            JSONObject(singleQuoteFixed)
         } catch (_: Exception) {
             null
         }

@@ -107,6 +107,8 @@ object ImageStorageManager {
                     } catch (_: Exception) {}
                 }
             }
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
         } catch (e: Exception) {
             Log.e(TAG, "toBase64DataUri failed", e)
             null

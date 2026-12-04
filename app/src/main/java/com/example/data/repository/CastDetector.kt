@@ -573,6 +573,181 @@ object CastDetectorEngine {
         val reason: String
     )
 
+    enum class CastDecision { PROMOTE, BUFFER_PENDING, REJECT }
+
+    data class NarrativeSignificanceResult(
+        val score: Int,
+        val decision: CastDecision,
+        val hasDirectDialogue: Boolean,
+        val hasUserAddress: Boolean,
+        val hasRoleOrKinship: Boolean,
+        val hasHighImpactPlot: Boolean,
+        val isSimileOrDistantAnecdote: Boolean,
+        val reason: String
+    )
+
+    private val UNNAMED_EXTRA_HARD_BLOCK = setOf(
+        "garson", "taksici", "şoför", "sofor", "koruma", "bekçi", "bekci", "kasiyer",
+        "hemşire", "hemsire", "polis", "asker", "müşteri", "musteri", "adam", "kadın", "kadin",
+        "çocuk", "cocuk", "yaşlı adam", "yasli adam", "genç kız", "genc kiz", "sekreter",
+        "yabancı", "yabanci", "zorba", "zorba çocuk", "öğrenci", "ogrenci", "güvenlik",
+        "güvenlik görevlisi", "kapıcı", "resepsiyonist", "tezgahtar", "kurye", "barmen",
+        "sürücü", "driver", "waiter", "guard", "stranger", "customer", "man", "woman", "boy", "girl"
+    )
+
+    private val CELEBRITY_OR_HISTORICAL_SIMILE_NAMES = setOf(
+        "einstein", "messi", "ronaldo", "newton", "tesla", "shakespeare", "napolyon",
+        "mozart", "beethoven", "picasso", "davinci", "aristoteles", "platon", "sokrates",
+        "batman", "superman", "spiderman", "sherlock", "joker", "voldemort", "darth",
+        "thor", "zeus", "herkül", "kleopatra", "sezar", "machiavelli", "freud"
+    )
+
+    private val HIGH_IMPACT_PLOT_CUES = listOf(
+        "kurtar", "ihanet", "sır", "yemin", "tehdit", "öldür", "yarala", "öptü", "sarıldı",
+        "ağla", "itiraf", "anlaşma", "kavga", "barış", "yardım", "emanet", "saldır",
+        "koru", "suçla", "aşık", "sevgili", "nişanlı", "evli", "düşman", "ortak", "patron",
+        "kardeş", "anne", "baba", "kanıt", "dosya", "tuzak", "kaçır", "gizli"
+    )
+
+    private val DISTANT_ANECDOTE_CUES = listOf(
+        "öyle derdi", "derdi", "anlatırdı", "bir zamanlar", "çocukken",
+        "geçen yıl", "yıllar önce", "teyze de", "amca da", "komşu da"
+    )
+
+    /**
+     * Anlatısal Önem Puanlayıcı (Faz 3.1):
+     * 0..100 arası puan üretir:
+     * - >= 55: PROMOTE (cast_members'a doğrudan al)
+     * - 35..54: BUFFER_PENDING (ikinci kez geçince yükselt)
+     * - < 35: REJECT (figüran, benzetme veya uzak anekdot)
+     */
+    fun scoreNarrativeSignificance(
+        candidateName: String,
+        fullTurnText: String,
+        userQuery: String = "",
+        appearanceCount: Int = 1,
+        inferredRole: String = "Yan Karakter",
+        priorPendingHits: Int = 0,
+        context: Context? = null
+    ): NarrativeSignificanceResult {
+        val (canonical, titleRole) = extractCanonicalNameAndRole(candidateName)
+        val clean = canonical.ifBlank { candidateName.trim() }
+        val lower = trKey(clean)
+        val rawLower = trKey(candidateName)
+        val blacklist = getBlacklist(context)
+
+        // Hard block: unnamed extras, places/orgs, blacklist
+        if (clean.length < 2 ||
+            lower in UNNAMED_EXTRA_HARD_BLOCK ||
+            rawLower in UNNAMED_EXTRA_HARD_BLOCK ||
+            isGenericBackgroundExtra(clean, inferredRole) ||
+            isNonPersonPlaceOrOrganization(clean) ||
+            blacklist.contains(lower)
+        ) {
+            return NarrativeSignificanceResult(
+                score = 0,
+                decision = CastDecision.REJECT,
+                hasDirectDialogue = false,
+                hasUserAddress = false,
+                hasRoleOrKinship = false,
+                hasHighImpactPlot = false,
+                isSimileOrDistantAnecdote = false,
+                reason = "İsimsiz figüran, mekan/kurum veya kara liste (-50)."
+            )
+        }
+
+        val escapedClean = Regex.escape(lower)
+        val lowerTurn = fullTurnText.lowercase(TR_LOCALE)
+        val lowerUser = userQuery.lowercase(TR_LOCALE)
+
+        // +35: Direct dialogue attribution or self-introduction
+        val hasDirectDialogue = DIALOGUE_ACTION_VERBS.any { verb ->
+            val v = Regex.escape(verb)
+            Regex("""${WB_L}$escapedClean(?:['‘’`][a-zçğıöşü]+)?\s+$v$WB_R""").containsMatchIn(lowerTurn) ||
+                Regex("""${WB_L}$v\s+$escapedClean$WB_R""").containsMatchIn(lowerTurn)
+        } || Regex("""["»”]\s*,?\s*$escapedClean$WB_R""").containsMatchIn(lowerTurn) ||
+            Regex("""${WB_L}(?:ben|adım|ismim)\s+$escapedClean$WB_R""").containsMatchIn(lowerTurn)
+
+        // +30: Direct address or intro by the user
+        val hasUserAddress = lowerUser.isNotBlank() &&
+            Regex("""${WB_L}$escapedClean(?:['‘’`][a-zçğıöşü]+)?$WB_R""").containsMatchIn(lowerUser)
+
+        // +25: Explicit role / kinship / title
+        val hasExplicitRole = titleRole != null ||
+            (inferredRole.isNotBlank() &&
+                inferredRole != "Yan Karakter" &&
+                inferredRole != "Sahnede Konuşan Karakter" &&
+                inferredRole != "Sahnede Eyleme Geçen Karakter") ||
+            KINSHIP_CUE_REGEXES.any { it.containsMatchIn(lowerTurn) && lowerTurn.contains(lower) }
+
+        // +20: Multi-sentence / multi-turn recurrence
+        val sentenceMentions = fullTurnText
+            .split(Regex("""[.!?\n]+"""))
+            .count { sent -> Regex("""${WB_L}$escapedClean(?:['‘’`][a-zçğıöşü]+)?$WB_R""").containsMatchIn(sent.lowercase(TR_LOCALE)) }
+        val hasRecurrence = appearanceCount >= 2 || priorPendingHits >= 1 || sentenceMentions >= 2
+
+        // +20: High-impact plot / emotional context in same sentence or nearby window
+        val candidateSentences = fullTurnText
+            .split(Regex("""[.!?\n]+"""))
+            .filter { sent -> Regex("""${WB_L}$escapedClean(?:['‘’`][a-zçğıöşü]+)?$WB_R""").containsMatchIn(sent.lowercase(TR_LOCALE)) }
+        val relevantSnippet = candidateSentences.joinToString(" ").lowercase(TR_LOCALE).ifBlank { lowerTurn }
+        val hasHighImpactPlot = HIGH_IMPACT_PLOT_CUES.any { cue -> relevantSnippet.contains(cue) }
+
+        // -40: Simile, celebrity metaphor, or distant non-active anecdote
+        val isSimile = Regex(
+            """(?:tıpkı|sanki|adeta|sanırsın)\s+$escapedClean$WB_R|${WB_L}$escapedClean(?:['‘’`][a-zçğıöşü]+)?(?:\s+\S+){0,2}\s+(?:gibi|kadar|misali)$WB_R"""
+        ).containsMatchIn(relevantSnippet)
+        val isCelebrityWithoutDialogue = !hasDirectDialogue && !hasUserAddress &&
+            lower.split(MULTI_SPACE_REGEX).any { it in CELEBRITY_OR_HISTORICAL_SIMILE_NAMES }
+        val isDistantAnecdote = !hasDirectDialogue && !hasUserAddress &&
+            DISTANT_ANECDOTE_CUES.any { cue -> relevantSnippet.contains(cue) }
+        val isSimileOrDistantAnecdote = isSimile || isCelebrityWithoutDialogue || isDistantAnecdote
+
+        var score = 0
+        if (hasDirectDialogue) score += 35
+        if (hasUserAddress) score += 30
+        if (hasExplicitRole) score += 25
+        if (hasRecurrence) score += 20
+        if (hasHighImpactPlot) score += 20
+        // Proper two-word full name ("Ali Yılmaz") gets a small specificity bonus (+10)
+        val tokens = clean.split(MULTI_SPACE_REGEX).filter { it.isNotBlank() }
+        if (tokens.size in 2..3 && tokens.all { it.firstOrNull()?.isUpperCase() == true }) {
+            score += 10
+        }
+        // Single clean proper-case mention in active scene without simile gets base 20 so role/recurrence pushes it cleanly
+        if (score == 0 && clean.firstOrNull()?.isUpperCase() == true && clean.length in 3..25) {
+            score += 20
+        }
+        if (isSimileOrDistantAnecdote) {
+            score -= 40
+        }
+
+        val clamped = score.coerceIn(0, 100)
+        val decision = when {
+            clamped >= 55 -> CastDecision.PROMOTE
+            clamped >= 35 -> CastDecision.BUFFER_PENDING
+            else -> CastDecision.REJECT
+        }
+        val reason = when {
+            isSimileOrDistantAnecdote -> "Benzetme/ünlü veya sahne dışı uzak anekdot (-40)"
+            hasDirectDialogue -> "Aktif diyalog sahibi karakter"
+            hasUserAddress -> "Kullanıcı doğrudan hitap etti/tanıttı"
+            hasRecurrence -> "Tekrarlı görünen hikâye karakteri"
+            hasExplicitRole -> "Belirgin rol/akrabalık ilişkisi"
+            else -> "Tekil/zayıf sahne geçişi"
+        }
+        return NarrativeSignificanceResult(
+            score = clamped,
+            decision = decision,
+            hasDirectDialogue = hasDirectDialogue,
+            hasUserAddress = hasUserAddress,
+            hasRoleOrKinship = hasExplicitRole,
+            hasHighImpactPlot = hasHighImpactPlot,
+            isSimileOrDistantAnecdote = isSimileOrDistantAnecdote,
+            reason = reason
+        )
+    }
+
     fun scoreCandidate(
         candidateName: String,
         sceneContext: String,
@@ -582,66 +757,36 @@ object CastDetectorEngine {
     ): CandidateScore {
         val (canonical, titleRole) = extractCanonicalNameAndRole(candidateName)
         val clean = canonical.ifBlank { candidateName.trim() }
-        val lower = clean.lowercase(TR_LOCALE)
-        val blacklist = getBlacklist(context)
-
-        if (isGenericBackgroundExtra(clean, inferredRole) ||
-            isNonPersonPlaceOrOrganization(clean) ||
-            blacklist.contains(lower) ||
-            clean.length < 2
-        ) {
+        val sig = scoreNarrativeSignificance(
+            candidateName = candidateName,
+            fullTurnText = sceneContext,
+            userQuery = "",
+            appearanceCount = appearanceCount,
+            inferredRole = inferredRole,
+            context = context
+        )
+        if (sig.decision == CastDecision.REJECT && sig.score == 0) {
             return CandidateScore(
                 isSignificant = false,
                 role = "Figüran",
                 confidence = 15,
                 difficultyMultiplier = 1.0,
-                reason = "Genel figüran, mekan/kurum veya kara liste eşleşmesi."
+                reason = sig.reason
             )
         }
-
-        var confidence = 40
         val role = titleRole ?: inferredRole
-
-        if (appearanceCount >= 2) {
-            confidence = maxOf(confidence, 85)
-        }
-
-        val escapedClean = Regex.escape(lower)
-        val lowerScene = sceneContext.lowercase(TR_LOCALE)
-        val hasSpeechCue = DIALOGUE_ACTION_VERBS.any { verb ->
-            val v = Regex.escape(verb)
-            Regex("""${WB_L}$escapedClean\s+$v$WB_R""").containsMatchIn(lowerScene) ||
-                Regex("""${WB_L}$v\s+$escapedClean$WB_R""").containsMatchIn(lowerScene)
-        } || Regex("""["»”]\s*,?\s*$escapedClean$WB_R""").containsMatchIn(lowerScene)
-        if (hasSpeechCue) {
-            confidence += 30
-        }
-
-        if (titleRole != null) {
-            confidence += 20
-        }
-
-        val isProperCase = clean.firstOrNull()?.isUpperCase() == true && clean.length in 3..25
-        if (isProperCase) {
-            confidence += 15
-        }
-
-        confidence = confidence.coerceIn(0, 100)
-
         val mult = when {
             role.contains("Doktor", ignoreCase = true) || role.contains("Komutan", ignoreCase = true) || role.contains("Müdür", ignoreCase = true) -> 0.75
             role.contains("Düşman", ignoreCase = true) || role.contains("Rakip", ignoreCase = true) -> 0.50
             role.contains("Arkadaş", ignoreCase = true) || role.contains("Dost", ignoreCase = true) -> 1.15
             else -> 1.0
         }
-
-        val isSignificant = confidence >= 50
         return CandidateScore(
-            isSignificant = isSignificant,
+            isSignificant = sig.decision == CastDecision.PROMOTE,
             role = if (role.isNotBlank() && role != "Yan Karakter") role else "Yan Karakter",
-            confidence = confidence,
+            confidence = sig.score,
             difficultyMultiplier = mult,
-            reason = if (hasSpeechCue) "Aktif diyalog sahibi karakter" else "Sahnede adı geçen karakter"
+            reason = sig.reason
         )
     }
 
@@ -686,9 +831,12 @@ object CastDetectorEngine {
         """${WB_L}([\p{L}]{2,25})['‘’`](${TURKISH_INFLECTION_SUFFIXES.joinToString("|") { Regex.escape(it) }})$WB_R"""
     )
     private val MID_SENTENCE_CAP_REGEX = Regex("""(?<=[\s,;:–—"'«“*])($NAME_PATTERN)$WB_R""")
-    // Run BEFORE STRIP_DQ_REGEX so quoted dialogue like `"Ben Ali Yılmaz"` or `"Ali'nin soyadı Yılmaz"` is captured!
+    // Run BEFORE STRIP_DQ_REGEX so quoted dialogue like `"Ben Ali Yılmaz"`, `"Adım Leyla"` or `"Ali'nin soyadı Yılmaz"` is captured!
     private val SELF_INTRO_FULL_NAME_REGEX = Regex(
         """${WB_L}(?i:ben|adım|adim|ismim|benim\s+adım|benim\s+adim|benim\s+ismim)\s+($NAME_PATTERN)\s+($NAME_PATTERN)$WB_R"""
+    )
+    private val SELF_INTRO_SINGLE_NAME_REGEX = Regex(
+        """${WB_L}(?i:adım|adim|ismim|benim\s+adım|benim\s+adim|benim\s+ismim)\s+($NAME_PATTERN)$WB_R"""
     )
     private val SURNAME_DECLARE_REGEX = Regex(
         """${WB_L}($NAME_PATTERN)(?:['‘’`](?:n?[ıiuü]n))?\s+(?i:soyad[ıi]|soyismi)\s+($NAME_PATTERN)$WB_R"""
@@ -733,6 +881,13 @@ object CastDetectorEngine {
             val sLower = trKey(second)
             if (first.length >= 2 && second.length >= 2 && fLower !in blacklist && sLower !in blacklist) {
                 addCandidate("$first $second", "Yan Karakter", SignalStrength.STRONG, m.value.take(120))
+            }
+        }
+        SELF_INTRO_SINGLE_NAME_REGEX.findAll(combinedText).forEach { m ->
+            val first = stemTurkishProperName(m.groupValues[1])
+            val fLower = trKey(first)
+            if (first.length >= 2 && fLower !in blacklist) {
+                addCandidate(first, "Yan Karakter", SignalStrength.STRONG, m.value.take(120))
             }
         }
         SURNAME_DECLARE_REGEX.findAll(combinedText).forEach { m ->
@@ -977,15 +1132,15 @@ object CastDetectorEngine {
 Sen Asroda'nın hikâye karakteri çıkarıcı ve figüran/yanlış pozitif eleyici yardımcı motorusun.
 Yalnızca GEÇERLİ tek JSON nesnesi üret; markdown veya açıklama YAZMA.
 Kurallar:
-1. Yalnızca GERÇEK ÖZEL İSMİ olan ve hikâyede/olay örgüsünde anlamlı veya tekrar eden rolü bulunan gerçek karakterleri "cast" dizisine al ("is_person": true).
+1. Yalnızca GERÇEK ÖZEL İSMİ olan ve hikâyede/olay örgüsünde aktif rolü veya tekrar eden önemi bulunan karakterleri "cast_new" dizisine al ("is_person": true).
 2. Ana bot ($botName) ve kullanıcı karakterini ($userCharName) ASLA ekleme.
-3. İsimsiz, tek sahnelik veya sıradan figüranları ("zorba çocuk", "okul zorbası", "garson", "öğrenci", "sınıf arkadaşı", "güvenlik görevlisi", "polis", "şoför", "yabancı" vb.) ve şehir/mekan/kurum/bina/soyut kavramları ("Galata", "Galata Kulesi", "Nevermore Akademisi", "Stark Tower", "Karanlık" vb.) ASLA cast'e alma, doğrudan "rejected" dizisine koy.
+3. İsimsiz, tek sahnelik figüranları ("garson", "taksici", "şoför", "koruma", "bekçi", "kasiyer", "hemşire", "polis", "asker", "müşteri", "adam", "kadın", "çocuk", "sekreter", "zorba çocuk"), benzetme/ünlü adlarını ("Einstein gibi", "Messi'nin golü gibi"), uzak anekdotlardaki önemsiz isimleri ("Annemin arkadaşı Ayşe teyze de öyle derdi") ve şehir/mekan/kurum adlarını ("Galata", "Nevermore", "Stark Tower") ASLA cast_new'e alma; doğrudan "rejected" dizisine koy.
 4. Türkçe çekim eklerini soyup kanonik ad yaz ("Leyla'nın" -> "Leyla").
 5. "role" ve "relation" alanları KESİNLİKLE %100 DOĞAL TÜRKÇE olmalıdır ("Friend", "Enemy", "Doctor" gibi İngilizce etiketler YASAKTIR!).
-6. Şu anda fiziksel olarak sahnede aktif olanlar için "in_scene": true, sadece geçmişten anılanlar için false yaz.
+6. Şu anda fiziksel olarak sahnede aktif olanlar için "in_scene": true, sadece geçmişten anılan önemli karakterler için false yaz.
 7. MEVCUT KAYITLI KADRO'daki tek kelimeli bir karakterin soyadı, yeni lakabı, mesleği/rolü, yaşı veya ilişkisi ortaya çıktıysa "cast_updates" dizisine yaz.
 JSON ŞEMASI:
-{"cast":[{"name":"Kadir","is_person":true,"aliases":["yaşlı saatçi"],"role":"saat ustası","relation":"mahalle tanıdığı","age":62,"in_scene":true}],"cast_updates":[{"existing_name":"Ali","full_name":"Ali Yılmaz","aliases":["Komiser Ali"],"role":"Komiser","relation":"eski dost","age":34,"note":"..."}],"rejected":["Galata","zorba çocuk"]}
+{"cast_new":[{"name":"Kadir","is_person":true,"aliases":["yaşlı saatçi"],"role":"saat ustası","relation":"mahalle tanıdığı","age":62,"in_scene":true}],"cast_updates":[{"old_name":"Ali","new_name":"Ali Yılmaz","aliases":["Komiser Ali"],"role":"Komiser","relation":"eski dost","age":34,"note":"..."}],"rejected":["Galata","garson"]}
         """.trimIndent()
 
         val suspiciousCandidates = localHits.map { it.canonicalName }.distinct().take(8)
@@ -1084,7 +1239,10 @@ JSON ŞEMASI:
             for (i in 0 until minOf(updatesArr.length(), 8)) {
                 val item = updatesArr.optJSONObject(i) ?: continue
                 val existingName = safeOptString(item, "existing_name")
+                    .ifBlank { safeOptString(item, "old_name") }
+                    .ifBlank { safeOptString(item, "name") }
                 val fullName = safeOptString(item, "full_name")
+                    .ifBlank { safeOptString(item, "new_name") }
                 if (existingName.isBlank() && fullName.isBlank()) continue
                 val aliases = mutableListOf<String>()
                 val aliasArr = item.optJSONArray("aliases")
@@ -1100,6 +1258,7 @@ JSON ŞEMASI:
                     item.optInt("age", -1).takeIf { it in 1..150 }
                 } else null
                 val note = safeOptString(item, "note")
+                    .ifBlank { safeOptString(item, "description") }
                 updates.add(
                     MicroAiCastUpdateDto(
                         existingName = existingName.ifBlank { fullName },

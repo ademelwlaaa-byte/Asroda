@@ -124,8 +124,10 @@ private fun FeatureToggleRow(
     isExperimental: Boolean = false
 ) {
     val reactiveFlow = remember(spec.key) { AppFeatureFlags.flowForKey(spec.key) }
-    val reactiveChecked by (reactiveFlow ?: kotlinx.coroutines.flow.MutableStateFlow(spec.getter()))
-        .collectAsStateWithLifecycle()
+    val flowToCollect = remember(spec.key, reactiveFlow) {
+        reactiveFlow ?: kotlinx.coroutines.flow.MutableStateFlow(spec.getter())
+    }
+    val reactiveChecked by flowToCollect.collectAsStateWithLifecycle()
     var fallbackChecked by remember(spec.key) { mutableStateOf(spec.getter()) }
     val checked = if (reactiveFlow != null) reactiveChecked else fallbackChecked
 

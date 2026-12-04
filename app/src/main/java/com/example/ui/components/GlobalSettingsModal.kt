@@ -171,8 +171,6 @@ fun GlobalSettingsModal(
     onImportData: suspend (String, Boolean) -> com.example.data.repository.BackupImportSummary,
     viewModel: com.example.ui.viewmodel.EmochiViewModel = androidx.lifecycle.viewmodel.compose.viewModel()
 ) {
-    BackHandler { onDismiss() }
-
     val context = LocalContext.current
     val clipboardManager = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
@@ -322,6 +320,8 @@ fun GlobalSettingsModal(
                 statusMessage = summaryText
                 importJson = ""
                 pendingImportJson = null
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
             } catch (e: Exception) {
                 statusMessage = "Yükleme hatası: ${e.message}"
                 Toast.makeText(context, "Yükleme hatası: ${e.message}", Toast.LENGTH_SHORT).show()
@@ -347,6 +347,8 @@ fun GlobalSettingsModal(
                     } else {
                         statusMessage = "Seçilen yedek dosyası boş."
                     }
+                } catch (ce: kotlinx.coroutines.CancellationException) {
+                    throw ce
                 } catch (e: Exception) {
                     statusMessage = "Dosya okuma hatası: ${e.message}"
                 } finally {
@@ -374,6 +376,8 @@ fun GlobalSettingsModal(
                     } else {
                         "Güvenli yedek (anahtarsız, v2) dosyaya kaydedildi."
                     }
+                } catch (ce: kotlinx.coroutines.CancellationException) {
+                    throw ce
                 } catch (e: Exception) {
                     statusMessage = "Kaydetme hatası: ${e.message}"
                 } finally {
@@ -589,9 +593,22 @@ fun GlobalSettingsModal(
     // FULL-SCREEN MOR NEON COSMIC GLASS OVERLAY (1:1 REFERENCE ACCURACY)
     // ═══════════════════════════════════════════════════════════════════════════
     androidx.activity.compose.BackHandler(
-        enabled = !showCatalogSearch && configuringCatalogSpec == null && !showCustomApiDialog && !showFreeKeylessSheet
+        enabled = !showCatalogSearch &&
+            configuringCatalogSpec == null &&
+            !showCustomApiDialog &&
+            !showFreeKeylessSheet &&
+            !showFallbackLogModal &&
+            !showFeatureFlagsPanel &&
+            !showUpdateModal &&
+            !showVoicePickerDialog &&
+            pendingImportJson == null
     ) {
-        onDismiss()
+        if (showQuickSearchBar || settingsSearchQuery.isNotEmpty()) {
+            settingsSearchQuery = ""
+            showQuickSearchBar = false
+        } else {
+            onDismiss()
+        }
     }
     CompositionLocalProvider(
         LocalAetheriaRootSize provides modalRootSizeState,
@@ -901,11 +918,12 @@ fun GlobalSettingsModal(
                                 Triple("Hareketi Azalt & Deneysel Özellikler", "hareket pil performans animasyon bayrak flag sistem", 3)
                             )
                         }
-                        val q = settingsSearchQuery.trim().lowercase()
+                        val q = com.example.util.ChatSearchHelper.foldTurkish(settingsSearchQuery.trim())
                         val matches = remember(q) {
                             if (q.isBlank()) quickEntries.take(4)
                             else quickEntries.filter { (title, tags, _) ->
-                                title.lowercase().contains(q) || tags.contains(q)
+                                com.example.util.ChatSearchHelper.foldTurkish(title).contains(q) ||
+                                    com.example.util.ChatSearchHelper.foldTurkish(tags).contains(q)
                             }
                         }
                         GlobalGlassInputField(
@@ -1259,8 +1277,9 @@ fun GlobalSettingsModal(
                                         activeApiItems.forEachIndexed { index, item ->
                                             val isFirst = index == 0
                                             val testRes = activeTestResults[item.key]
+                                            val keyRoot = item.key.lowercase(java.util.Locale.ROOT)
                                             val activeUtilityModel = item.customEntity?.utilityModel?.takeIf { it.isNotBlank() }
-                                                ?: aiUtilityModelsMap[item.key.lowercase()]?.takeIf { it.isNotBlank() }
+                                                ?: aiUtilityModelsMap[keyRoot]?.takeIf { it.isNotBlank() }
                                                 ?: ""
                                             ActiveApiPriorityRow(
                                                 index = index,
@@ -1269,7 +1288,7 @@ fun GlobalSettingsModal(
                                                 isFirstPreference = isFirst && !prioritizeFreeKeyless,
                                                 isTesting = testingActiveKey == item.key,
                                                 testResult = testRes,
-                                                healthState = providerHealthMap[item.key.lowercase()],
+                                                healthState = providerHealthMap[keyRoot],
                                                 activeUtilityModel = activeUtilityModel,
                                                 isSelectingUtility = isSelectingUtilityKey == item.key,
                                                 onAiSelectUtilityModel = {
@@ -1303,29 +1322,42 @@ fun GlobalSettingsModal(
                                                     }
                                                 },
                                                 onTest = {
+                                                    if (testingActiveKey != null) return@ActiveApiPriorityRow
                                                     scope.launch {
                                                         testingActiveKey = item.key
-                                                        val res = viewModel.testCustomProviderConnection(
-                                                            baseUrl = item.baseUrl,
-                                                            apiKey = item.apiKeyPlain,
-                                                            modelName = item.model,
-                                                            apiFormat = item.apiFormat
-                                                        )
-                                                        if (res.isSuccess) {
-                                                            com.example.data.managers.ProviderHealthTracker.resetHealth(item.key)
-                                                            com.example.data.managers.ProviderHealthTracker.recordSuccess(item.key, res.latencyMs)
-                                                            val hasManualCustomUtil = !item.customEntity?.utilityModel.isNullOrBlank()
-                                                            if (!hasManualCustomUtil && com.example.util.AppFeatureFlags.getAiUtilityModel(item.key).isBlank()) {
-                                                                viewModel.selectUtilityModelWithAi(
-                                                                    providerKey = item.key,
-                                                                    apiKeyOverride = item.apiKeyPlain.takeIf { it.isNotBlank() },
-                                                                    baseUrlOverride = item.baseUrl.takeIf { it.isNotBlank() },
-                                                                    silent = true
-                                                                )
+                                                        try {
+                                                            val res = viewModel.testCustomProviderConnection(
+                                                                baseUrl = item.baseUrl,
+                                                                apiKey = item.apiKeyPlain,
+                                                                modelName = item.model,
+                                                                apiFormat = item.apiFormat
+                                                            )
+                                                            if (res.isSuccess) {
+                                                                com.example.data.managers.ProviderHealthTracker.resetHealth(item.key)
+                                                                com.example.data.managers.ProviderHealthTracker.recordSuccess(item.key, res.latencyMs)
+                                                                val hasManualCustomUtil = !item.customEntity?.utilityModel.isNullOrBlank()
+                                                                if (!hasManualCustomUtil && com.example.util.AppFeatureFlags.getAiUtilityModel(item.key).isBlank()) {
+                                                                    viewModel.selectUtilityModelWithAi(
+                                                                        providerKey = item.key,
+                                                                        apiKeyOverride = item.apiKeyPlain.takeIf { it.isNotBlank() },
+                                                                        baseUrlOverride = item.baseUrl.takeIf { it.isNotBlank() },
+                                                                        silent = true
+                                                                    )
+                                                                }
                                                             }
+                                                            activeTestResults = activeTestResults + (item.key to res)
+                                                        } catch (ce: kotlinx.coroutines.CancellationException) {
+                                                            throw ce
+                                                        } catch (e: Exception) {
+                                                            activeTestResults = activeTestResults + (
+                                                                item.key to EmochiRepository.ProviderTestResult(
+                                                                    isSuccess = false,
+                                                                    errorMessage = e.message ?: "Bağlantı testi başarısız oldu."
+                                                                )
+                                                            )
+                                                        } finally {
+                                                            if (testingActiveKey == item.key) testingActiveKey = null
                                                         }
-                                                        activeTestResults = activeTestResults + (item.key to res)
-                                                        testingActiveKey = null
                                                     }
                                                 },
                                                 onDelete = { removeApiItem(item) }
@@ -2473,6 +2505,7 @@ fun GlobalSettingsModal(
                                         icon = Icons.Default.ContentCopy,
                                         label = "Kopyala",
                                         onClick = {
+                                            if (isBusy) return@SmallGlassActionPill
                                             scope.launch {
                                                 isBusy = true
                                                 try {
@@ -2481,6 +2514,8 @@ fun GlobalSettingsModal(
                                                     clipboardManager.setText(AnnotatedString(json))
                                                     Toast.makeText(context, "Yedek panoya kopyalandı!", Toast.LENGTH_SHORT).show()
                                                     statusMessage = "v2 yedek panoya kopyalandı."
+                                                } catch (ce: kotlinx.coroutines.CancellationException) {
+                                                    throw ce
                                                 } catch (e: Exception) {
                                                     statusMessage = "Hata: ${e.message}"
                                                 } finally {
@@ -2494,6 +2529,7 @@ fun GlobalSettingsModal(
                                         icon = Icons.Default.FileDownload,
                                         label = "Kaydet",
                                         onClick = {
+                                            if (isBusy) return@SmallGlassActionPill
                                             saveFileLauncher.launch("emochi_backup_${System.currentTimeMillis() / 1000}.json")
                                         },
                                         modifier = Modifier.weight(1f)
@@ -2502,6 +2538,7 @@ fun GlobalSettingsModal(
                                         icon = Icons.Default.Share,
                                         label = "Paylaş",
                                         onClick = {
+                                            if (isBusy) return@SmallGlassActionPill
                                             scope.launch {
                                                 isBusy = true
                                                 try {
@@ -2514,6 +2551,8 @@ fun GlobalSettingsModal(
                                                         chooserTitle = "Yedeği Dosya Olarak Paylaş"
                                                     )
                                                     statusMessage = "Yedek dosyası paylaşıma hazırlandı."
+                                                } catch (ce: kotlinx.coroutines.CancellationException) {
+                                                    throw ce
                                                 } catch (e: Exception) {
                                                     statusMessage = "Paylaşım hatası: ${e.message}"
                                                 } finally {

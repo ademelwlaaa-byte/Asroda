@@ -37,6 +37,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -342,6 +343,8 @@ fun CharacterEmotionControlModal(
     LaunchedEffect(bot.id) {
         loadedCastMembers = try {
             viewModel.getCastMembersForBot(bot.id).filter { !it.isBlacklisted }
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
         } catch (_: Exception) {
             emptyList()
         }
@@ -360,28 +363,47 @@ fun CharacterEmotionControlModal(
         )
     }
 
-    val characterStatesMap = remember(bot.emotionState, characterEmotions, mergedSideCharacters) {
-        val map = linkedMapOf<String, com.example.data.local.EmotionState>()
-        map["main"] = com.example.data.local.EmotionState.fromJson(bot.emotionState)
-        val existingByLower = characterEmotions.associateBy { it.characterName.trim().lowercase(EMOTION_STUDIO_TR_LOCALE) }
-        mergedSideCharacters.forEach { (name, desc) ->
-            val entity = existingByLower[name.lowercase(EMOTION_STUDIO_TR_LOCALE)]
-            map[name] = if (entity != null) {
-                com.example.data.local.EmotionState.fromJson(entity.emotionState)
-            } else {
-                com.example.data.local.EmotionState.calculateBaselineEmotionState(bot.aiName, name, desc)
-            }
-        }
-        mutableStateMapOf<String, com.example.data.local.EmotionState>().apply { putAll(map) }
+    val characterStatesMap = remember(bot.id) {
+        mutableStateMapOf<String, com.example.data.local.EmotionState>()
+    }
+    val dirtyTabs = remember(bot.id) {
+        mutableStateListOf<String>()
     }
 
-    LaunchedEffect(characterStatesMap.keys.toList()) {
-        if (selectedTab != "main" && !characterStatesMap.containsKey(selectedTab)) {
+    LaunchedEffect(bot.id, bot.emotionState, characterEmotions, mergedSideCharacters) {
+        if ("main" !in dirtyTabs) {
+            characterStatesMap["main"] = com.example.data.local.EmotionState.fromJson(bot.emotionState)
+        }
+        val existingByLower = characterEmotions.associateBy { it.characterName.trim().lowercase(EMOTION_STUDIO_TR_LOCALE) }
+        mergedSideCharacters.forEach { (name, desc) ->
+            if (name !in dirtyTabs) {
+                val entity = existingByLower[name.lowercase(EMOTION_STUDIO_TR_LOCALE)]
+                characterStatesMap[name] = if (entity != null) {
+                    com.example.data.local.EmotionState.fromJson(entity.emotionState)
+                } else {
+                    com.example.data.local.EmotionState.calculateBaselineEmotionState(bot.aiName, name, desc)
+                }
+            }
+        }
+    }
+
+    fun updateSelectedState(next: com.example.data.local.EmotionState) {
+        if (selectedTab !in dirtyTabs) dirtyTabs.add(selectedTab)
+        characterStatesMap[selectedTab] = next
+    }
+
+    val validTabs = remember(mergedSideCharacters) {
+        setOf("main") + mergedSideCharacters.map { it.first }
+    }
+    LaunchedEffect(validTabs) {
+        if (selectedTab != "main" && selectedTab !in validTabs) {
             selectedTab = "main"
         }
     }
 
-    val curState = characterStatesMap[selectedTab] ?: com.example.data.local.EmotionState()
+    val curState = characterStatesMap[selectedTab]
+        ?: if (selectedTab == "main") com.example.data.local.EmotionState.fromJson(bot.emotionState)
+        else com.example.data.local.EmotionState()
 
     var showAddCustomDialog by remember { mutableStateOf(false) }
     var newCustomName by remember { mutableStateOf("") }
@@ -391,10 +413,18 @@ fun CharacterEmotionControlModal(
     var newCustomCurrent by remember { mutableStateOf("50") }
     var newCustomPurpose by remember { mutableStateOf("") }
 
-    LaunchedEffect(activeSection, bot.id) {
-        if (activeSection == "history" && !historyLoaded) {
+    LaunchedEffect(activeSection, bot.id, selectedTab) {
+        if (activeSection == "history") {
+            historyLoaded = false
             try {
-                emotionHistory = viewModel.getRecentEmotionHistory(bot.id, 30)
+                emotionHistory = if (selectedTab == "main") {
+                    viewModel.getRecentEmotionHistory(bot.id, 30)
+                        .filter { it.characterName == null }
+                } else {
+                    viewModel.getRecentCharacterEmotionHistory(bot.id, selectedTab, 30)
+                }
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
             } catch (_: Exception) {
                 emotionHistory = emptyList()
             } finally {
@@ -495,7 +525,7 @@ fun CharacterEmotionControlModal(
                                             label = m,
                                             selected = curState.dominantEmotion.trim().lowercase(EMOTION_STUDIO_TR_LOCALE) == m,
                                             onClick = {
-                                                characterStatesMap[selectedTab] = curState.copy(dominantEmotion = m)
+                                                updateSelectedState(curState.copy(dominantEmotion = m))
                                             }
                                         )
                                     }
@@ -503,7 +533,7 @@ fun CharacterEmotionControlModal(
                                 Spacer(Modifier.height(10.dp))
                                 MorCamGlassTextField(
                                     value = curState.dominantEmotion,
-                                    onValueChange = { characterStatesMap[selectedTab] = curState.copy(dominantEmotion = it) },
+                                    onValueChange = { updateSelectedState(curState.copy(dominantEmotion = it)) },
                                     placeholder = "Özel ruh hali girin..."
                                 )
                                 Spacer(Modifier.height(10.dp))
@@ -516,7 +546,7 @@ fun CharacterEmotionControlModal(
                                         Spacer(Modifier.height(4.dp))
                                         MorCamGlassTextField(
                                             value = curState.computedSecondaryEmotion ?: "",
-                                            onValueChange = { characterStatesMap[selectedTab] = curState.copy(computedSecondaryEmotion = it.ifBlank { null }) },
+                                            onValueChange = { updateSelectedState(curState.copy(computedSecondaryEmotion = it.ifBlank { null })) },
                                             placeholder = "ör. minnettar"
                                         )
                                     }
@@ -525,7 +555,7 @@ fun CharacterEmotionControlModal(
                                         Spacer(Modifier.height(4.dp))
                                         MorCamGlassTextField(
                                             value = curState.suppressedEmotion,
-                                            onValueChange = { characterStatesMap[selectedTab] = curState.copy(suppressedEmotion = it) },
+                                            onValueChange = { updateSelectedState(curState.copy(suppressedEmotion = it)) },
                                             placeholder = "ör. çekingenlik"
                                         )
                                     }
@@ -542,7 +572,7 @@ fun CharacterEmotionControlModal(
                                         MorCamChipPill(
                                             label = label,
                                             selected = curState.tension.equals(tensionKey, ignoreCase = true),
-                                            onClick = { characterStatesMap[selectedTab] = curState.copy(tension = tensionKey) }
+                                            onClick = { updateSelectedState(curState.copy(tension = tensionKey)) }
                                         )
                                     }
                                 }
@@ -551,7 +581,7 @@ fun CharacterEmotionControlModal(
                                 Spacer(Modifier.height(6.dp))
                                 MorCamGlassTextField(
                                     value = curState.speechPattern,
-                                    onValueChange = { characterStatesMap[selectedTab] = curState.copy(speechPattern = it) },
+                                    onValueChange = { updateSelectedState(curState.copy(speechPattern = it)) },
                                     placeholder = "ör. utangaç, kısık sesli, hızlı konuşan..."
                                 )
                                 Spacer(Modifier.height(10.dp))
@@ -582,7 +612,7 @@ fun CharacterEmotionControlModal(
                                     onValueChange = { raw ->
                                         val next = raw.roundToInt().coerceIn(1, 10)
                                         if (next != curState.resilience) {
-                                            characterStatesMap[selectedTab] = curState.copy(resilience = next)
+                                            updateSelectedState(curState.copy(resilience = next))
                                         }
                                     },
                                     valueRange = 1f..10f,
@@ -615,19 +645,19 @@ fun CharacterEmotionControlModal(
                                 }
                                 Spacer(Modifier.height(12.dp))
                                 EmotionStudioSliderRow("Sevgi & Yakınlık", aff, Color(0xFFE879F9)) { v ->
-                                    characterStatesMap[selectedTab] = curState.copy(relationshipAxes = curState.relationshipAxes.copy(affectionScore = v))
+                                    updateSelectedState(curState.copy(relationshipAxes = curState.relationshipAxes.copy(affectionScore = v)))
                                 }
                                 EmotionStudioSliderRow("Güven Seviyesi", curState.trust, Color(0xFFC4B5FD)) { v ->
-                                    characterStatesMap[selectedTab] = curState.copy(primaryEmotions = curState.primaryEmotions.copy(trust = v))
+                                    updateSelectedState(curState.copy(primaryEmotions = curState.primaryEmotions.copy(trust = v)))
                                 }
                                 EmotionStudioSliderRow("Fiziksel Yakınlık", curState.physicalComfortScore, MorCamTokens.LavenderSoft) { v ->
-                                    characterStatesMap[selectedTab] = curState.copy(physicalComfortScore = v)
+                                    updateSelectedState(curState.copy(physicalComfortScore = v))
                                 }
                                 EmotionStudioSliderRow("Kırgınlık / Mesafe", curState.hurt, Color(0xFF818CF8)) { v ->
-                                    characterStatesMap[selectedTab] = curState.copy(relationshipAxes = curState.relationshipAxes.copy(resentmentScore = v))
+                                    updateSelectedState(curState.copy(relationshipAxes = curState.relationshipAxes.copy(resentmentScore = v)))
                                 }
                                 EmotionStudioSliderRow("Takıntı / Bağımlılık", curState.obsession, MorCamTokens.DestructiveRimAccent) { v ->
-                                    characterStatesMap[selectedTab] = curState.copy(obsessionScore = v)
+                                    updateSelectedState(curState.copy(obsessionScore = v))
                                 }
                             }
                         }
@@ -639,25 +669,25 @@ fun CharacterEmotionControlModal(
                             ) {
                                 val p = curState.primaryEmotions
                                 EmotionStudioSliderRow("Neşe / Mutluluk", p.joy, EmotionStudioPrimaryColors[0]) { v ->
-                                    characterStatesMap[selectedTab] = curState.copy(primaryEmotions = p.copy(joy = v))
+                                    updateSelectedState(curState.copy(primaryEmotions = p.copy(joy = v)))
                                 }
                                 EmotionStudioSliderRow("Üzüntü / Keder", p.sadness, EmotionStudioPrimaryColors[1]) { v ->
-                                    characterStatesMap[selectedTab] = curState.copy(primaryEmotions = p.copy(sadness = v))
+                                    updateSelectedState(curState.copy(primaryEmotions = p.copy(sadness = v)))
                                 }
                                 EmotionStudioSliderRow("Öfke / Kızgınlık", p.anger, EmotionStudioPrimaryColors[2]) { v ->
-                                    characterStatesMap[selectedTab] = curState.copy(primaryEmotions = p.copy(anger = v))
+                                    updateSelectedState(curState.copy(primaryEmotions = p.copy(anger = v)))
                                 }
                                 EmotionStudioSliderRow("Korku / Endişe", p.fear, EmotionStudioPrimaryColors[3]) { v ->
-                                    characterStatesMap[selectedTab] = curState.copy(primaryEmotions = p.copy(fear = v))
+                                    updateSelectedState(curState.copy(primaryEmotions = p.copy(fear = v)))
                                 }
                                 EmotionStudioSliderRow("Tiksinme", p.disgust, EmotionStudioPrimaryColors[4]) { v ->
-                                    characterStatesMap[selectedTab] = curState.copy(primaryEmotions = p.copy(disgust = v))
+                                    updateSelectedState(curState.copy(primaryEmotions = p.copy(disgust = v)))
                                 }
                                 EmotionStudioSliderRow("Şaşkınlık", p.surprise, EmotionStudioPrimaryColors[5]) { v ->
-                                    characterStatesMap[selectedTab] = curState.copy(primaryEmotions = p.copy(surprise = v))
+                                    updateSelectedState(curState.copy(primaryEmotions = p.copy(surprise = v)))
                                 }
                                 EmotionStudioSliderRow("Beklenti / Heyecan", p.anticipation, EmotionStudioPrimaryColors[6]) { v ->
-                                    characterStatesMap[selectedTab] = curState.copy(primaryEmotions = p.copy(anticipation = v))
+                                    updateSelectedState(curState.copy(primaryEmotions = p.copy(anticipation = v)))
                                 }
                             }
                         }
@@ -756,8 +786,10 @@ fun CharacterEmotionControlModal(
                                                             onClick = {
                                                                 if (index in customList.indices) {
                                                                     val updated = customList.toMutableList().apply { removeAt(index) }
-                                                                    characterStatesMap[selectedTab] = curState.copy(
-                                                                        customEmotionsJson = com.example.data.local.CustomEmotionDefinition.listToJsonArrayStr(updated)
+                                                                    updateSelectedState(
+                                                                        curState.copy(
+                                                                            customEmotionsJson = com.example.data.local.CustomEmotionDefinition.listToJsonArrayStr(updated)
+                                                                        )
                                                                     )
                                                                 }
                                                             },
@@ -785,8 +817,10 @@ fun CharacterEmotionControlModal(
                                                             if (next != ce.currentValue && index in customList.indices) {
                                                                 val updatedItem = ce.copy(currentValue = next)
                                                                 val updated = customList.toMutableList().apply { set(index, updatedItem) }
-                                                                characterStatesMap[selectedTab] = curState.copy(
-                                                                    customEmotionsJson = com.example.data.local.CustomEmotionDefinition.listToJsonArrayStr(updated)
+                                                                updateSelectedState(
+                                                                    curState.copy(
+                                                                        customEmotionsJson = com.example.data.local.CustomEmotionDefinition.listToJsonArrayStr(updated)
+                                                                    )
                                                                 )
                                                             }
                                                         },
@@ -831,7 +865,7 @@ fun CharacterEmotionControlModal(
                                     }
                                 } else {
                                     val recentAff = remember(emotionHistory) {
-                                        emotionHistory.filter { it.characterName == null }.takeLast(20)
+                                        emotionHistory.takeLast(20)
                                     }
                                     val recentEvents = remember(emotionHistory) {
                                         emotionHistory.takeLast(8).reversed()
@@ -1018,9 +1052,13 @@ fun CharacterEmotionControlModal(
                 MorCamCapsuleButton(
                     text = "Duyguları Kaydet",
                     onClick = {
-                        characterStatesMap["main"]?.let { onSaveBotEmotion(it.toJson()) }
-                        characterStatesMap.forEach { (charKey, state) ->
-                            if (charKey != "main") onSaveCharacterEmotionState(charKey, state.toJson())
+                        if ("main" in dirtyTabs) {
+                            characterStatesMap["main"]?.let { onSaveBotEmotion(it.toJson()) }
+                        }
+                        dirtyTabs.forEach { charKey ->
+                            if (charKey != "main") {
+                                characterStatesMap[charKey]?.let { onSaveCharacterEmotionState(charKey, it.toJson()) }
+                            }
                         }
                         onDismiss()
                     },
@@ -1134,8 +1172,10 @@ fun CharacterEmotionControlModal(
                                     purpose = newCustomPurpose.trim()
                                 )
                                 val updatedList = curState.customEmotions + newDef
-                                characterStatesMap[selectedTab] = curState.copy(
-                                    customEmotionsJson = com.example.data.local.CustomEmotionDefinition.listToJsonArrayStr(updatedList)
+                                updateSelectedState(
+                                    curState.copy(
+                                        customEmotionsJson = com.example.data.local.CustomEmotionDefinition.listToJsonArrayStr(updatedList)
+                                    )
                                 )
                                 showAddCustomDialog = false
                                 newCustomName = ""

@@ -127,9 +127,13 @@ class EmochiViewModel @JvmOverloads constructor(
     private val _isCreatingFromTemplate = MutableStateFlow(false)
     val isCreatingFromTemplate: StateFlow<Boolean> = _isCreatingFromTemplate.asStateFlow()
 
-    // ── Response Version Previews (for non-latest messages) ──
+    // ── Response Version Previews & Atomic Switching Lock ──
     private val _olderVersionPreviews = MutableStateFlow<Map<String, OlderVersionPreviewState>>(emptyMap())
     val olderVersionPreviews: StateFlow<Map<String, OlderVersionPreviewState>> = _olderVersionPreviews.asStateFlow()
+
+    private val _isSwitchingVersion = MutableStateFlow(false)
+    val isSwitchingVersion: StateFlow<Boolean> = _isSwitchingVersion.asStateFlow()
+    private val versionSwitchMutex = kotlinx.coroutines.sync.Mutex()
 
     // ── Conversation Branching (Parallel Timelines) ──
     private val _branchFamily = MutableStateFlow<List<BotEntity>>(emptyList())
@@ -643,7 +647,7 @@ class EmochiViewModel @JvmOverloads constructor(
 
         try {
             val pairedUserMsgId = messagesForPrompt.lastOrNull { it.role == "user" }?.id.orEmpty()
-            if (!isReuse) {
+            if (!isReuse && storageBotId == bot.id) {
                 repository.captureTurnPreSnapshot(
                     botId = bot.id,
                     messageId = liveMsgId,
@@ -762,7 +766,9 @@ class EmochiViewModel @JvmOverloads constructor(
                     speakerName = speakerName
                 ).also { repository.saveMessage(it) }
             }
-            repository.finalizeTurnRollbackSnapshot(botId = bot.id, messageId = finalAiMsg.id)
+            if (storageBotId == bot.id) {
+                repository.finalizeTurnRollbackSnapshot(botId = bot.id, messageId = finalAiMsg.id)
+            }
             clearStreamingUiState()
             maybeAutoSpeakReply(finalAiMsg.id, sanitizedReply)
             loadEmotionalDefenseState(bot.id)
@@ -839,7 +845,16 @@ class EmochiViewModel @JvmOverloads constructor(
     private fun setActiveBotId(botId: String?) {
         if (_activeBotId.value != botId) {
             stopGeneration()
+            searchJob?.cancel()
+            searchJob = null
             _olderVersionPreviews.value = emptyMap()
+            _tokenContextMetrics.value = TokenContextMetrics()
+            _pendingCastMember.value = null
+            pendingCastBannerShownAtMessageCount = -1
+            _searchQuery.value = null
+            _searchResults.value = emptyList()
+            _starredMessages.value = emptyList()
+            _lastSystemPrompt.value = null
         }
         _activeBotId.value = botId
         EmochiRepository.activeBotId = botId
@@ -1181,6 +1196,33 @@ class EmochiViewModel @JvmOverloads constructor(
         }
     }
 
+    private val _isRecalibratingTimeline = MutableStateFlow(false)
+    val isRecalibratingTimeline: StateFlow<Boolean> = _isRecalibratingTimeline.asStateFlow()
+
+    fun recalibrateTimelineFromAllMessages(
+        botId: String,
+        onDone: (Result<EmochiRepository.TimelineRecalibrationResult>) -> Unit = {}
+    ) {
+        if (_isRecalibratingTimeline.value) return
+        viewModelScope.launch {
+            _isRecalibratingTimeline.value = true
+            try {
+                val res = repository.recalibrateTimelineFromAllMessages(botId)
+                if (res != null) {
+                    onDone(Result.success(res))
+                } else {
+                    onDone(Result.failure(IllegalStateException("Bot bulunamadı")))
+                }
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                onDone(Result.failure(e))
+            } finally {
+                _isRecalibratingTimeline.value = false
+            }
+        }
+    }
+
     private val sendMutex = kotlinx.coroutines.sync.Mutex()
 
     // Son özetlemenin gerçekleştiği mesaj sayısını botId başına tutar
@@ -1405,7 +1447,7 @@ class EmochiViewModel @JvmOverloads constructor(
     fun sendMessage(text: String) {
         val botId = _activeBotId.value ?: return
         val sanitizedText = repository.sanitizeUserInput(text)
-        if (sanitizedText.isBlank() || _isSending.value) return
+        if (sanitizedText.isBlank() || _isSending.value || _isSwitchingVersion.value) return
         _isSending.value = true
 
         activeGenerationJob = viewModelScope.launch {
@@ -1528,7 +1570,7 @@ class EmochiViewModel @JvmOverloads constructor(
 
     fun retryMessage(msgId: String) {
         val botId = _activeBotId.value ?: return
-        if (_isSending.value) return
+        if (_isSending.value || _isSwitchingVersion.value) return
         _isSending.value = true
 
         activeGenerationJob = viewModelScope.launch {
@@ -1580,11 +1622,13 @@ class EmochiViewModel @JvmOverloads constructor(
 
     fun regenerateLastResponse() {
         val botId = _activeBotId.value ?: return
-        if (_isSending.value) return
+        if (_isSending.value || _isSwitchingVersion.value) return
         _isSending.value = true
 
         activeGenerationJob = viewModelScope.launch {
             withSendLock {
+                var rolledBackTargetMsgId: String? = null
+                var previousActiveVersionIndex = 0
                 try {
                     _errorMessage.value = null
                     cancelPostTurnExtraction(botId)
@@ -1605,6 +1649,7 @@ class EmochiViewModel @JvmOverloads constructor(
                     // Archive original reply as version 0 if missing, then roll back pre-turn state
                     // while preserving TurnRollbackSnapshotEntity for repeatable version switches.
                     if (targetMsg != null) {
+                        previousActiveVersionIndex = targetMsg.activeVersionIndex.coerceAtLeast(0)
                         repository.ensureInitialMessageVersion(botId, targetMsg)
                         repository.rollbackMessageTurnData(
                             botId = botId,
@@ -1612,6 +1657,7 @@ class EmochiViewModel @JvmOverloads constructor(
                             deleteTargetMessage = false,
                             preservePreTurnSnapshot = true
                         )
+                        rolledBackTargetMsgId = targetMsg.id
                         loadArchivedMemories(botId)
                         loadEntityRelations(botId)
                         loadHiddenRagCount(botId)
@@ -1628,6 +1674,7 @@ class EmochiViewModel @JvmOverloads constructor(
                         skipDynamicDifficultyUpdate = true,
                         preserveExistingTimestamp = targetMsg?.timestamp
                     )
+                    rolledBackTargetMsgId = null
                     replyResult.unlockedMilestone?.let { _milestoneEvent.tryEmit(it) }
                     val freshBot = repository.getBot(botId) ?: botToUse
                     val finalMsgs = remainingMsgs + aiMsg
@@ -1640,8 +1687,40 @@ class EmochiViewModel @JvmOverloads constructor(
                         schedulePostTurnMemoryExtraction(freshBot, finalMsgs, lastUserText, aiMsg.text, sourceMessageId = aiMsg.id)
                     }
                 } catch (_: kotlinx.coroutines.CancellationException) {
-                    // Kullanıcı durdurdu
+                    // Kullanıcı durdurdu: önceki aktif sürümü (genellikle 0) ve durum snapshot'ını geri yükle
+                    val restoreId = rolledBackTargetMsgId
+                    if (restoreId != null) {
+                        kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                            try {
+                                repository.switchLatestAssistantVersionAtomic(
+                                    botId = botId,
+                                    messageId = restoreId,
+                                    targetVersionIndex = previousActiveVersionIndex
+                                )
+                                loadArchivedMemories(botId)
+                                loadEntityRelations(botId)
+                                loadHiddenRagCount(botId)
+                                loadEmotionalDefenseState(botId)
+                            } catch (_: Exception) {}
+                        }
+                    }
                 } catch (e: Exception) {
+                    val restoreId = rolledBackTargetMsgId
+                    if (restoreId != null) {
+                        kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                            try {
+                                repository.switchLatestAssistantVersionAtomic(
+                                    botId = botId,
+                                    messageId = restoreId,
+                                    targetVersionIndex = previousActiveVersionIndex
+                                )
+                                loadArchivedMemories(botId)
+                                loadEntityRelations(botId)
+                                loadHiddenRagCount(botId)
+                                loadEmotionalDefenseState(botId)
+                            } catch (_: Exception) {}
+                        }
+                    }
                     _errorMessage.value = extractUserFriendlyErrorMessage(e)
                 }
             }
@@ -1651,14 +1730,16 @@ class EmochiViewModel @JvmOverloads constructor(
     /**
      * Switches between stored versions of an assistant message via explicit ‹ / › buttons
      * (NO horizontal swipe).
-     * - For the latest assistant message: atomically rolls back previous active version side-effects,
-     *   activates the selected version text, and restores its post-turn emotion/world/calendar/cast snapshot.
+     * - For the latest assistant message: uses dedicated [versionSwitchMutex] + [_isSwitchingVersion]
+     *   (never flashes [_isSending] shimmer or triggers scroll jumps), atomically rolls back previous
+     *   active version side-effects, activates the selected version text, and restores its post-turn
+     *   emotion/world/calendar/cast snapshot.
      * - For older messages (chat continued after): shows a non-destructive preview + Mor Cam action bar
-     *   allowing the user to fork a parallel branch from that version or read-only.
+     *   allowing the user to fork a parallel branch from that version or preview only.
      */
     fun switchMessageVersion(msgId: String, targetIndex: Int) {
         val botId = _activeBotId.value ?: return
-        if (_isSending.value || _streamingMsgId.value != null) return
+        if (_isSending.value || _isSwitchingVersion.value || _streamingMsgId.value != null) return
 
         viewModelScope.launch {
             val msgs = repository.getMessageListForBot(botId)
@@ -1669,25 +1750,29 @@ class EmochiViewModel @JvmOverloads constructor(
 
             if (isLatestAssistant) {
                 if (safeTarget == msg.activeVersionIndex) return@launch
-                _isSending.value = true
-                withSendLock {
-                    try {
-                        cancelPostTurnExtraction(botId)
-                        val switched = repository.switchLatestAssistantVersionAtomic(
-                            botId = botId,
-                            messageId = msgId,
-                            targetVersionIndex = safeTarget
-                        )
-                        if (switched != null) {
-                            _olderVersionPreviews.value = _olderVersionPreviews.value - msgId
-                            loadArchivedMemories(botId)
-                            loadEntityRelations(botId)
-                            loadHiddenRagCount(botId)
-                            loadEmotionalDefenseState(botId)
-                        }
-                    } catch (e: Exception) {
-                        _errorMessage.value = e.message ?: "Yanıt sürümü değiştirilemedi."
+                if (!versionSwitchMutex.tryLock()) return@launch
+                _isSwitchingVersion.value = true
+                try {
+                    cancelPostTurnExtraction(botId)
+                    val switched = repository.switchLatestAssistantVersionAtomic(
+                        botId = botId,
+                        messageId = msgId,
+                        targetVersionIndex = safeTarget
+                    )
+                    if (switched != null) {
+                        _olderVersionPreviews.value = _olderVersionPreviews.value - msgId
+                        loadArchivedMemories(botId)
+                        loadEntityRelations(botId)
+                        loadHiddenRagCount(botId)
+                        loadEmotionalDefenseState(botId)
                     }
+                } catch (ce: kotlinx.coroutines.CancellationException) {
+                    throw ce
+                } catch (e: Exception) {
+                    _errorMessage.value = e.message ?: "Yanıt sürümü değiştirilemedi."
+                } finally {
+                    versionSwitchMutex.unlock()
+                    _isSwitchingVersion.value = false
                 }
             } else {
                 // Older message: preview without mutating subsequent timeline
@@ -1732,7 +1817,7 @@ class EmochiViewModel @JvmOverloads constructor(
         onBranchCreated: ((BotEntity) -> Unit)? = null
     ) {
         val botId = _activeBotId.value ?: return
-        if (_isSending.value) return
+        if (_isSending.value || _isSwitchingVersion.value) return
         viewModelScope.launch {
             try {
                 cancelPostTurnExtraction(botId)
@@ -1858,8 +1943,11 @@ class EmochiViewModel @JvmOverloads constructor(
     fun removeSceneImageForMessage(messageId: String) {
         val botId = _activeBotId.value ?: return
         viewModelScope.launch {
+            val bot = repository.getBot(botId)
             val msg = repository.getMessageListForBot(botId).firstOrNull { it.id == messageId } ?: return@launch
-            com.example.util.SceneImageGenerator.deleteSceneImageFile(msg.sceneImagePath)
+            if (msg.sceneImagePath.isNotBlank() && bot?.chatBgUrl != msg.sceneImagePath) {
+                com.example.util.SceneImageGenerator.deleteSceneImageFile(msg.sceneImagePath)
+            }
             repository.updateMessageSceneImage(messageId, "", "")
         }
     }
@@ -1907,7 +1995,7 @@ class EmochiViewModel @JvmOverloads constructor(
 
     fun triggerCrossTalkTurn() {
         val botId = _activeBotId.value ?: return
-        if (_isSending.value || !AppFeatureFlags.isMultiBotSceneEnabled) return
+        if (_isSending.value || _isSwitchingVersion.value || !AppFeatureFlags.isMultiBotSceneEnabled) return
         _isSending.value = true
 
         activeGenerationJob = viewModelScope.launch {
@@ -1975,7 +2063,7 @@ class EmochiViewModel @JvmOverloads constructor(
     fun editMessage(msgId: String, newText: String) {
         val botId = _activeBotId.value ?: return
         val trimmedNewText = newText.trim()
-        if (trimmedNewText.isBlank() || _isSending.value) return
+        if (trimmedNewText.isBlank() || _isSending.value || _isSwitchingVersion.value) return
         _isSending.value = true
 
         activeGenerationJob = viewModelScope.launch {
@@ -1988,7 +2076,7 @@ class EmochiViewModel @JvmOverloads constructor(
                     if (idx == -1) return@withSendLock
 
                     val isUserMsg = msgs[idx].role == "user"
-                    val editedMsg = msgs[idx].copy(text = trimmedNewText, timestamp = System.currentTimeMillis())
+                    val editedMsg = msgs[idx].copy(text = trimmedNewText)
 
                     if (isUserMsg) {
                         // Roll back EVERY message after idx in reverse chronological order so every layer
@@ -2049,7 +2137,11 @@ class EmochiViewModel @JvmOverloads constructor(
     }
 
     fun deleteMessage(msgId: String) {
+        if (_isSwitchingVersion.value) return
         val botId = _activeBotId.value
+        if (_streamingMsgId.value == msgId) {
+            stopGeneration()
+        }
         viewModelScope.launch {
             if (botId != null) cancelPostTurnExtraction(botId)
             repository.deleteMessage(msgId)
@@ -2063,6 +2155,10 @@ class EmochiViewModel @JvmOverloads constructor(
     }
 
     fun rewindToMessage(botId: String, msgId: String) {
+        if (_isSwitchingVersion.value) return
+        if (_activeBotId.value == botId && _isSending.value) {
+            stopGeneration()
+        }
         viewModelScope.launch {
             try {
                 cancelPostTurnExtraction(botId)
@@ -2071,6 +2167,8 @@ class EmochiViewModel @JvmOverloads constructor(
                 loadEntityRelations(botId)
                 loadHiddenRagCount(botId)
                 loadEmotionalDefenseState(botId)
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
             } catch (e: Exception) {
                 _errorMessage.value = e.message ?: "Geri alma başarısız oldu."
             }
@@ -2163,14 +2261,18 @@ class EmochiViewModel @JvmOverloads constructor(
     private val _searchResults = MutableStateFlow<List<com.example.data.local.MessageEntity>>(emptyList())
     val searchResults: StateFlow<List<com.example.data.local.MessageEntity>> = _searchResults.asStateFlow()
 
+    private var searchJob: kotlinx.coroutines.Job? = null
+
     fun setSearchQuery(query: String?) {
         _searchQuery.value = query
+        searchJob?.cancel()
+        searchJob = null
         if (query.isNullOrBlank()) {
             _searchResults.value = emptyList()
             return
         }
         val botId = _activeBotId.value ?: return
-        viewModelScope.launch {
+        searchJob = viewModelScope.launch {
             val trimmed = query.trim()
             val dbMatches = repository.searchMessages(botId, trimmed)
             val liveMsgs = activeMessages.value
@@ -2185,11 +2287,15 @@ class EmochiViewModel @JvmOverloads constructor(
                     merged[msg.id] = msg
                 }
             }
-            _searchResults.value = merged.values.sortedBy { it.timestamp }
+            if (_searchQuery.value == query && _activeBotId.value == botId) {
+                _searchResults.value = merged.values.sortedBy { it.timestamp }
+            }
         }
     }
 
     fun clearSearch() {
+        searchJob?.cancel()
+        searchJob = null
         _searchQuery.value = null
         _searchResults.value = emptyList()
     }
@@ -2286,7 +2392,7 @@ class EmochiViewModel @JvmOverloads constructor(
 
     fun continueStoryScene() {
         val botId = _activeBotId.value ?: return
-        if (_isSending.value) return
+        if (_isSending.value || _isSwitchingVersion.value) return
         _isSending.value = true
 
         activeGenerationJob = viewModelScope.launch {

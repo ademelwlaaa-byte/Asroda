@@ -225,13 +225,16 @@ fun BotListScreen(
     val booksListState = androidx.compose.foundation.lazy.rememberLazyListState()
     val coroutineScope = rememberCoroutineScope()
 
-    // System Back button closes Aiden Stories menu or returns to "chats" tab first before exiting
-    BackHandler(enabled = showAidenStoriesMenu || activeTab != "chats") {
-        if (showAidenStoriesMenu) {
-            showAidenStoriesMenu = false
-        } else {
-            activeTab = "chats"
-            coroutineScope.launch { chatsListState.scrollToItem(0) }
+    // System Back button closes overlays/search or returns to "chats" tab first before exiting
+    BackHandler(enabled = confirmDeleteId != null || showAidenStoriesMenu || searchQuery.isNotEmpty() || activeTab != "chats") {
+        when {
+            confirmDeleteId != null -> confirmDeleteId = null
+            showAidenStoriesMenu -> showAidenStoriesMenu = false
+            searchQuery.isNotEmpty() -> searchQuery = ""
+            else -> {
+                activeTab = "chats"
+                coroutineScope.launch { chatsListState.scrollToItem(0) }
+            }
         }
     }
 

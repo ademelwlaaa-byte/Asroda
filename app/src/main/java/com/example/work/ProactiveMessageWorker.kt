@@ -181,6 +181,7 @@ class ProactiveMessageWorker(
                         com.example.data.repository.TurkishLanguageGuard.isEnglishDominant(replyText)
                     ) continue
 
+                    if (bot.id == EmochiRepository.activeBotId) continue
                     val msgTs = System.currentTimeMillis()
                     val aiMsg = MessageEntity(
                         id = UUID.randomUUID().toString(),
@@ -193,9 +194,14 @@ class ProactiveMessageWorker(
                     // saveMessage also advances bot.lastMessageTimestamp atomically
                     repository.saveMessage(aiMsg)
 
+                    val displayName = if (bot.mode == "universe") {
+                        bot.universeName.ifBlank { bot.aiName }
+                    } else {
+                        bot.aiName.ifBlank { bot.universeName }
+                    }.ifBlank { "Karakterin" }
                     sendNotification(
                         botId = bot.id,
-                        botName = bot.aiName,
+                        botName = displayName,
                         messagePreview = sanitizeNotificationPreview(replyText)
                     )
                     sentCount++

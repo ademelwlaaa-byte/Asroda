@@ -91,9 +91,17 @@ fun LorebookManagerModal(
     var editingEntry by remember { mutableStateOf<LorebookEntryEntity?>(null) }
     var testQuery by remember { mutableStateOf("") }
     var showSimulator by remember { mutableStateOf(false) }
+    var pendingDeleteLorebook by remember { mutableStateOf<LorebookEntity?>(null) }
 
     MorCamDialogShell(
-        onDismissRequest = onDismiss,
+        onDismissRequest = {
+            if (selectedLorebook != null) {
+                selectedLorebookId = null
+                showSimulator = false
+            } else {
+                onDismiss()
+            }
+        },
         title = if (selectedLorebook == null) "Evren Ansiklopedisi (Lorebook)" else selectedLorebook.name,
         subtitle = if (selectedLorebook == null) {
             "$botName için bağlı ansiklopediler (${linkedSet.size} aktif)"
@@ -343,10 +351,7 @@ fun LorebookManagerModal(
                         selected = false,
                         icon = Icons.Default.Delete,
                         onClick = {
-                            val delId = selectedLorebook.id
-                            selectedLorebookId = null
-                            viewModel.deleteLorebook(delId)
-                            Toast.makeText(context, "Ansiklopedi silindi", Toast.LENGTH_SHORT).show()
+                            pendingDeleteLorebook = selectedLorebook
                         }
                     )
                 }
@@ -544,7 +549,7 @@ fun LorebookManagerModal(
                                 Spacer(Modifier.width(8.dp))
                                 Box(
                                     modifier = Modifier
-                                        .size(30.dp)
+                                        .size(38.dp)
                                         .clip(CircleShape)
                                         .background(Color(0x28F87171))
                                         .clickable { viewModel.deleteLorebookEntry(entry.id) },
@@ -554,7 +559,7 @@ fun LorebookManagerModal(
                                         imageVector = Icons.Default.Delete,
                                         contentDescription = "Maddeyi Sil",
                                         tint = Color(0xFFFCA5A5),
-                                        modifier = Modifier.size(15.dp)
+                                        modifier = Modifier.size(17.dp)
                                     )
                                 }
                             }
@@ -645,6 +650,8 @@ fun LorebookManagerModal(
                                 selectedLorebookId = imported.id
                                 showImportDialog = false
                                 Toast.makeText(context, "\"${imported.name}\" içe aktarıldı ✦", Toast.LENGTH_SHORT).show()
+                            } catch (ce: kotlinx.coroutines.CancellationException) {
+                                throw ce
                             } catch (e: Exception) {
                                 Toast.makeText(context, "JSON hatası: ${e.message}", Toast.LENGTH_LONG).show()
                             }
@@ -798,6 +805,52 @@ fun LorebookManagerModal(
                     variant = MorCamButtonVariant.Primary,
                     modifier = Modifier.fillMaxWidth()
                 )
+            }
+        }
+    }
+
+    val deleteTarget = pendingDeleteLorebook
+    if (deleteTarget != null) {
+        MorCamDialogShell(
+            onDismissRequest = { pendingDeleteLorebook = null },
+            title = "Ansiklopediyi Sil",
+            subtitle = "Bu işlem tüm maddeleri kalıcı olarak kaldırır",
+            icon = Icons.Default.Delete
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(
+                    text = "\"${deleteTarget.name}\" ansiklopedisini ve içindeki tüm maddeleri silmek istediğine emin misin?",
+                    fontFamily = InterFontFamily,
+                    color = MorCamTokens.LavenderLight,
+                    fontSize = 13.sp,
+                    lineHeight = 18.sp
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    MorCamCapsuleButton(
+                        text = "Vazgeç",
+                        onClick = { pendingDeleteLorebook = null },
+                        variant = MorCamButtonVariant.Secondary,
+                        modifier = Modifier.weight(1f)
+                    )
+                    MorCamCapsuleButton(
+                        text = "Kalıcı Sil",
+                        onClick = {
+                            val delId = deleteTarget.id
+                            pendingDeleteLorebook = null
+                            if (selectedLorebookId == delId) {
+                                selectedLorebookId = null
+                                showSimulator = false
+                            }
+                            viewModel.deleteLorebook(delId)
+                            Toast.makeText(context, "Ansiklopedi silindi", Toast.LENGTH_SHORT).show()
+                        },
+                        variant = MorCamButtonVariant.Destructive,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
             }
         }
     }

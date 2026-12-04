@@ -692,6 +692,9 @@ fun BotQuickProfileSheet(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
+                    val builtInAvatarRes = remember(bot.id, bot.aiName, bot.universeName, bot.avatarUrl) {
+                        if (bot.avatarUrl.isBlank()) com.example.ui.screens.resolveBuiltInBotAvatarRes(bot) else null
+                    }
                     Box(
                         modifier = Modifier
                             .size(54.dp)
@@ -700,20 +703,29 @@ fun BotQuickProfileSheet(
                             .border(1.4.dp, MorCamTokens.RimGradient, CircleShape),
                         contentAlignment = Alignment.Center
                     ) {
-                        BotAvatarImage(
-                            avatarUrl = bot.avatarUrl.takeIf { it.isNotBlank() },
-                            contentDescription = displayName,
-                            modifier = Modifier.fillMaxSize(),
-                            fallback = {
-                                Text(
-                                    text = avatarInitial,
-                                    fontFamily = com.example.ui.theme.DisplaySerifFontFamily,
-                                    color = MorCamTokens.SilverLavenderBright,
-                                    fontSize = 20.sp,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                            }
-                        )
+                        if (builtInAvatarRes != null) {
+                            androidx.compose.foundation.Image(
+                                painter = androidx.compose.ui.res.painterResource(id = builtInAvatarRes),
+                                contentDescription = displayName,
+                                contentScale = androidx.compose.ui.layout.ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        } else {
+                            BotAvatarImage(
+                                avatarUrl = bot.avatarUrl.takeIf { it.isNotBlank() },
+                                contentDescription = displayName,
+                                modifier = Modifier.fillMaxSize(),
+                                fallback = {
+                                    Text(
+                                        text = avatarInitial,
+                                        fontFamily = com.example.ui.theme.DisplaySerifFontFamily,
+                                        color = MorCamTokens.SilverLavenderBright,
+                                        fontSize = 20.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                            )
+                        }
                     }
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
@@ -1033,6 +1045,8 @@ fun AdminConsoleModal(
                                     clipboard?.setPrimaryClip(ClipData.newPlainText("Emochi_Full_DB", json))
                                     Toast.makeText(context, "Tüm DB JSON pano kopyalandı!", Toast.LENGTH_SHORT).show()
                                 }
+                            } catch (ce: kotlinx.coroutines.CancellationException) {
+                                throw ce
                             } catch (e: Exception) {
                                 Toast.makeText(context, "Dışa aktarma hatası: ${e.message ?: "Bilinmeyen hata"}", Toast.LENGTH_SHORT).show()
                             } finally {
@@ -1380,7 +1394,14 @@ fun UpdateCheckerModal(
 
 @Composable
 fun ProviderReliabilityDashboardUI() {
-    val statsList = remember { com.example.util.ProviderRateLimitTracker.getAllSecondaryStats() }
+    var refreshTick by remember { mutableIntStateOf(0) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            kotlinx.coroutines.delay(5_000L)
+            refreshTick++
+        }
+    }
+    val statsList = remember(refreshTick) { com.example.util.ProviderRateLimitTracker.getAllSecondaryStats() }
 
     MorCamGlassCard(
         cornerRadius = 18.dp,
@@ -1413,10 +1434,11 @@ fun ProviderReliabilityDashboardUI() {
                     .clip(RoundedCornerShape(50))
                     .background(Color(0x457C3AED))
                     .border(0.7.dp, MorCamTokens.LavenderSoft.copy(alpha = 0.6f), RoundedCornerShape(50))
+                    .clickable(onClickLabel = "İstatistikleri yenile") { refreshTick++ }
                     .padding(horizontal = 8.dp, vertical = 2.dp)
             ) {
                 Text(
-                    text = "CANLI",
+                    text = "CANLI ↻",
                     fontFamily = com.example.ui.theme.InterFontFamily,
                     color = MorCamTokens.LavenderLight,
                     fontSize = 9.sp,

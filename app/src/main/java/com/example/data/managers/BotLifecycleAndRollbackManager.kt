@@ -16,6 +16,7 @@ import com.example.data.local.MessageEntity
 import com.example.data.local.MessageVersionEntity
 import com.example.data.local.SensitiveTriggerEntity
 import com.example.data.local.TurnRollbackSnapshotEntity
+import com.example.data.local.WorldState
 import com.example.data.repository.BaselineEmotionEngine
 import com.example.data.repository.EmochiRepository
 import com.example.data.repository.KeyCharacter
@@ -129,7 +130,16 @@ class BotLifecycleAndRollbackManager(
         botDao.insertOrUpdate(safeBot)
         if (previousBot != null && previousBot.chatBgUrl.isNotBlank() && previousBot.chatBgUrl != safeBot.chatBgUrl) {
             context?.let { ctx ->
-                com.example.util.ImageStorageManager.deleteLocalBackgroundIfOwned(ctx, previousBot.chatBgUrl)
+                val stillReferencedByOtherBot = try {
+                    botDao.getAllBotsList().any { it.id != safeBot.id && it.chatBgUrl == previousBot.chatBgUrl }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Exception) {
+                    true
+                }
+                if (!stillReferencedByOtherBot) {
+                    com.example.util.ImageStorageManager.deleteLocalBackgroundIfOwned(ctx, previousBot.chatBgUrl)
+                }
             }
         }
         try {
@@ -645,8 +655,13 @@ class BotLifecycleAndRollbackManager(
     // ── Messages, Starred & Reactions ─────────────────────────────────────────
 
     suspend fun saveMessage(msg: MessageEntity) {
-        if (msg.text.isBlank()) return
-        messageDao.insertMessage(msg)
+        val sanitizedMsg = if (msg.role == "assistant") {
+            msg.copy(text = com.example.util.ResponseSanitizer.stripAllInternalProtocolBlocks(msg.text).trim())
+        } else {
+            msg
+        }
+        if (sanitizedMsg.text.isBlank() && sanitizedMsg.status != "streaming") return
+        messageDao.insertMessage(sanitizedMsg)
         try {
             val bot = botDao.getBotById(msg.botId)
             if (bot != null) {
@@ -1181,11 +1196,11 @@ class BotLifecycleAndRollbackManager(
             if (castArr != null) {
                 val currentCast = castMemberDao.getCastMembersForBot(botId)
                 val currentCastById = currentCast.associateBy { it.id }
-                val currentCastByName = currentCast.associateBy { it.name.lowercase(Locale.ROOT) }
+                val currentCastByName = currentCast.associateBy { CastMemberManager.turkishNameKey(it.name) }
                 for (i in 0 until castArr.length()) {
                     val obj = castArr.optJSONObject(i) ?: continue
                     val cid = obj.optLong("id", -1L)
-                    val cname = obj.optString("name", "").lowercase(Locale.ROOT)
+                    val cname = CastMemberManager.turkishNameKey(obj.optString("name", ""))
                     val cur = currentCastById[cid] ?: currentCastByName[cname] ?: continue
                     castMemberDao.updateCastMember(
                         cur.copy(
@@ -1248,11 +1263,12 @@ class BotLifecycleAndRollbackManager(
         if (existing != null) return@withContext existing
         val bot = botDao.getBotById(botId) ?: return@withContext null
         val castJson = captureCurrentCastSnapshotJson(botId)
+        val cleanText = com.example.util.ResponseSanitizer.stripAllInternalProtocolBlocks(message.text).trim()
         val initial = MessageVersionEntity(
             messageId = message.id,
             botId = botId,
             versionIndex = 0,
-            text = message.text,
+            text = cleanText,
             provider = message.provider,
             createdAt = message.timestamp,
             postEmotionStateJson = bot.emotionState,
@@ -1278,13 +1294,16 @@ class BotLifecycleAndRollbackManager(
             val bot = botDao.getBotById(botId) ?: return@withTransaction null
             val castJson = captureCurrentCastSnapshotJson(botId)
 
+            val cleanNewText = com.example.util.ResponseSanitizer.stripAllInternalProtocolBlocks(newText).trim()
+            if (cleanNewText.isBlank()) return@withTransaction null
             var versions = messageVersionDao.getVersionsForMessage(messageId).toMutableList()
             if (versions.none { it.versionIndex == 0 }) {
+                val cleanV0Text = com.example.util.ResponseSanitizer.stripAllInternalProtocolBlocks(msg.text).trim()
                 val v0 = MessageVersionEntity(
                     messageId = messageId,
                     botId = botId,
                     versionIndex = 0,
-                    text = msg.text,
+                    text = cleanV0Text,
                     provider = msg.provider,
                     createdAt = msg.timestamp,
                     postEmotionStateJson = bot.emotionState,
@@ -1319,7 +1338,7 @@ class BotLifecycleAndRollbackManager(
                     messageId = messageId,
                     botId = botId,
                     versionIndex = nextIndex,
-                    text = newText,
+                    text = cleanNewText,
                     provider = newProvider,
                     createdAt = System.currentTimeMillis(),
                     postEmotionStateJson = bot.emotionState,
@@ -1333,7 +1352,7 @@ class BotLifecycleAndRollbackManager(
 
             val finalVersions = messageVersionDao.getVersionsForMessage(messageId)
             val newMsg = msg.copy(
-                text = newText,
+                text = cleanNewText,
                 provider = newProvider,
                 status = "success",
                 activeVersionIndex = nextIndex,
@@ -1364,7 +1383,7 @@ class BotLifecycleAndRollbackManager(
             val versions = messageVersionDao.getVersionsForMessage(messageId)
             messageDao.insertMessage(
                 msg.copy(
-                    text = targetVersion.text,
+                    text = com.example.util.ResponseSanitizer.stripAllInternalProtocolBlocks(targetVersion.text).trim(),
                     provider = targetVersion.provider,
                     activeVersionIndex = targetVersion.versionIndex,
                     versionCount = versions.size.coerceAtLeast(1)
@@ -1372,22 +1391,70 @@ class BotLifecycleAndRollbackManager(
             )
             val bot = botDao.getBotById(botId)
             if (bot != null) {
+                val restoredDayCounter = if (targetVersion.postStoryDayCounter > 0L) {
+                    targetVersion.postStoryDayCounter
+                } else {
+                    bot.storyDayCounter
+                }
+                val restoredCalDate = if (bot.hasExplicitStoryDate) {
+                    targetVersion.postStoryCalendarDate.ifBlank { bot.storyCalendarDate }
+                } else {
+                    ""
+                }
+                val (_, _, restoredAge) = TimePerceptionEngine.advanceCalendarDateAndCheckAge(
+                    currentCalendarDateStr = restoredCalDate,
+                    currentDayCounter = restoredDayCounter,
+                    elapsedDaysToAdd = 0,
+                    birthDateStr = bot.birthDate,
+                    initialAge = bot.initialAge
+                )
                 botDao.insertOrUpdate(
                     bot.copy(
                         emotionState = targetVersion.postEmotionStateJson.ifBlank { bot.emotionState },
                         worldAtmosphere = targetVersion.postWorldAtmosphereJson.ifBlank { bot.worldAtmosphere },
-                        storyDayCounter = if (targetVersion.postStoryDayCounter > 0L) targetVersion.postStoryDayCounter else bot.storyDayCounter,
-                        storyCalendarDate = targetVersion.postStoryCalendarDate,
+                        storyDayCounter = restoredDayCounter,
+                        storyCalendarDate = restoredCalDate,
                         sceneTime = targetVersion.postSceneTime,
+                        currentAge = restoredAge,
                         updatedAt = System.currentTimeMillis()
                     )
                 )
             }
             restoreCastSnapshotJson(botId, targetVersion.postCastSnapshotJson)
         }
+        onClearTurnRollbackCaches(botId)
         invalidateMemoryCaches(botId)
         autoBackupToStorage()
         targetVersion
+    }
+
+    /**
+     * Hibrit Katman 2 (Utility AI) veya Katman 3 (deterministik fallback) yanıt kaydedildikten
+     * sonra hikaye gününü / sahne vaktini güncellediğinde aktif yanıt sürümünün
+     * post-turn zaman ve atmosfer alanlarını anında eşitler.
+     */
+    suspend fun syncMessageVersionPostTimeState(
+        botId: String,
+        messageId: String
+    ) = withContext(Dispatchers.IO) {
+        if (messageId.isBlank()) return@withContext
+        try {
+            val bot = botDao.getBotById(botId) ?: return@withContext
+            val msg = messageDao.getMessageById(messageId) ?: return@withContext
+            val activeVersion = messageVersionDao.getVersion(messageId, msg.activeVersionIndex)
+                ?: return@withContext
+            messageVersionDao.updateVersion(
+                activeVersion.copy(
+                    postEmotionStateJson = bot.emotionState,
+                    postWorldAtmosphereJson = bot.worldAtmosphere,
+                    postStoryDayCounter = bot.storyDayCounter,
+                    postStoryCalendarDate = bot.storyCalendarDate,
+                    postSceneTime = bot.sceneTime
+                )
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Exception) {}
     }
 
     suspend fun updateMessageSceneImage(
@@ -1649,12 +1716,12 @@ class BotLifecycleAndRollbackManager(
                 for (cm in sourceCast) {
                     castMemberDao.insertCastMember(cm.copy(id = 0L, botId = newBotId))
                 }
-                val copiedNamesLower = sourceCast.map { it.name.lowercase(Locale.ROOT) }.toSet()
+                val copiedNamesLower = sourceCast.map { CastMemberManager.turkishNameKey(it.name) }.toSet()
                 if (historicalCastSnapshotJson.isNotBlank()) {
                     restoreCastSnapshotJson(newBotId, historicalCastSnapshotJson)
                 } else {
                     val sourceEmotions = emotionDao.getEmotionsForBot(sourceBotId)
-                        .filter { it.characterName.lowercase(Locale.ROOT) in copiedNamesLower }
+                        .filter { CastMemberManager.turkishNameKey(it.characterName) in copiedNamesLower }
                     for (ce in sourceEmotions) {
                         emotionDao.insertOrUpdate(ce.copy(id = 0L, botId = newBotId))
                     }
@@ -1749,6 +1816,19 @@ class BotLifecycleAndRollbackManager(
             val targetTimestamp = targetMsg.timestamp
             val targetMsgCount = targetIdx + 1
 
+            // Zaman & atmosfer restorasyonu için silmeden önce hedef sürümü ve bir sonraki turun
+            // pre-turn snapshot'ını oku (forkConversationAtMessage ile birebir aynı doğruluk).
+            val targetVersion = if (targetMsg.role == "assistant") {
+                messageVersionDao.getVersion(targetMsg.id, targetMsg.activeVersionIndex)
+            } else null
+            val nextMsgAfterTarget = allMsgs.getOrNull(targetIdx + 1)
+            val nextSnapshot = nextMsgAfterTarget?.let { nm ->
+                turnRollbackSnapshotDao.getByMessageId(nm.id)
+                    ?: turnRollbackSnapshotDao.getByUserMessageId(nm.id)
+            } ?: turnRollbackSnapshotDao.getSnapshotsForBot(botId)
+                .filter { it.turnStartedAt > targetTimestamp }
+                .minByOrNull { it.turnStartedAt }
+
             for (i in (targetIdx + 1) until allMsgs.size) {
                 com.example.util.SceneImageGenerator.deleteSceneImageFile(allMsgs[i].sceneImagePath)
                 messageDao.deleteMessageById(allMsgs[i].id)
@@ -1806,31 +1886,61 @@ class BotLifecycleAndRollbackManager(
             val remainingEvents = memoryEventDao.getActiveEventsBeforeOrAt(botId, targetTimestamp)
             val latestEvent = remainingEvents.firstOrNull()
 
-            val restoredCalDate = if (latestEvent != null && latestEvent.storyCalendarDateStr.isNotBlank()) {
-                latestEvent.storyCalendarDateStr
-            } else if (targetMsgCount <= 1) {
-                if (bot.hasExplicitStoryDate) bot.storyCalendarDate else ""
-            } else {
-                bot.storyCalendarDate
+            val restoredDayCounter = when {
+                targetVersion != null && targetVersion.postStoryDayCounter > 0L -> targetVersion.postStoryDayCounter
+                nextSnapshot != null && nextSnapshot.preStoryDayCounter > 0L -> nextSnapshot.preStoryDayCounter
+                latestEvent != null && latestEvent.storyDayIndex > 0L -> latestEvent.storyDayIndex
+                targetMsgCount <= 1 -> 1L
+                else -> bot.storyDayCounter
             }
 
-            val restoredDayCounter = if (latestEvent != null && latestEvent.storyDayIndex > 0) {
-                latestEvent.storyDayIndex
-            } else if (targetMsgCount <= 1) {
-                1L
+            val restoredCalDate = if (!bot.hasExplicitStoryDate) {
+                ""
             } else {
-                bot.storyDayCounter
+                when {
+                    targetVersion != null && targetVersion.postStoryCalendarDate.isNotBlank() -> targetVersion.postStoryCalendarDate
+                    nextSnapshot != null && nextSnapshot.preStoryCalendarDate.isNotBlank() -> nextSnapshot.preStoryCalendarDate
+                    latestEvent != null && latestEvent.storyCalendarDateStr.isNotBlank() -> latestEvent.storyCalendarDateStr
+                    else -> bot.storyCalendarDate
+                }
             }
 
-            val (_, _, restoredAge) = TimePerceptionEngine.advanceCalendarDateAndCheckAge(
+            val restoredSceneTime = when {
+                targetVersion != null -> targetVersion.postSceneTime
+                nextSnapshot != null -> nextSnapshot.preSceneTime
+                targetMsgCount <= 1 -> ""
+                else -> bot.sceneTime
+            }
+
+            val baseRestoredWorldAtm = when {
+                targetVersion != null && targetVersion.postWorldAtmosphereJson.isNotBlank() -> targetVersion.postWorldAtmosphereJson
+                nextSnapshot != null && nextSnapshot.preWorldAtmosphereJson.isNotBlank() -> nextSnapshot.preWorldAtmosphereJson
+                else -> bot.worldAtmosphere
+            }
+            val restoredWorldAtm = if (restoredSceneTime.isNotBlank()) {
+                try {
+                    val ws = WorldState.fromJson(baseRestoredWorldAtm)
+                    val prettyTimeOfDay = TimePerceptionEngine.prettySceneTime(restoredSceneTime)
+                        .ifBlank { ws.meso.timeOfDay }
+                    ws.copy(meso = ws.meso.copy(timeOfDay = prettyTimeOfDay)).toJson()
+                } catch (_: Exception) {
+                    baseRestoredWorldAtm
+                }
+            } else {
+                baseRestoredWorldAtm
+            }
+
+            val (_, _, computedAge) = TimePerceptionEngine.advanceCalendarDateAndCheckAge(
                 currentCalendarDateStr = restoredCalDate,
                 currentDayCounter = restoredDayCounter,
                 elapsedDaysToAdd = 0,
                 birthDateStr = bot.birthDate,
                 initialAge = bot.initialAge
             )
-
-            val restoredSceneTime = if (targetMsgCount <= 1) "" else bot.sceneTime
+            val restoredAge = when {
+                nextSnapshot != null && nextSnapshot.preCurrentAge > 0 && restoredCalDate.isBlank() -> nextSnapshot.preCurrentAge
+                else -> computedAge
+            }
 
             if (lastMainHistory != null) {
                 val restoredEmotionJson = lastMainHistory.fullVectorJson
@@ -1838,6 +1948,7 @@ class BotLifecycleAndRollbackManager(
                     bot.copy(
                         emotionState = restoredEmotionJson,
                         previousEmotionState = restoredEmotionJson,
+                        worldAtmosphere = restoredWorldAtm,
                         storyCalendarDate = restoredCalDate,
                         storyDayCounter = restoredDayCounter,
                         currentAge = restoredAge,
@@ -1852,6 +1963,7 @@ class BotLifecycleAndRollbackManager(
                     bot.copy(
                         emotionState = baseline,
                         previousEmotionState = baseline,
+                        worldAtmosphere = restoredWorldAtm,
                         storyCalendarDate = restoredCalDate,
                         storyDayCounter = restoredDayCounter,
                         currentAge = restoredAge,

@@ -29,6 +29,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -546,6 +547,8 @@ fun BookReaderView(
                 // Scroll smoothly to the Decision Seal right above the new Scene Header (or Scene Header itself)
                 val scrollTarget = (targetRowIdx - 1).coerceAtLeast(0)
                 listState.animateScrollToItem(scrollTarget)
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
             } catch (_: Exception) {
             }
             pendingScrollToNodeId = null
@@ -1727,10 +1730,22 @@ private fun CustomAiBookCanvas(
     var freeInput by remember { mutableStateOf("") }
     val listState = rememberLazyListState()
 
+    LaunchedEffect(messages.size, choices.size) {
+        val lastIdx = (listState.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)
+        if (messages.isNotEmpty() && lastIdx >= 0) {
+            try {
+                listState.animateScrollToItem(lastIdx)
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
+            } catch (_: Exception) {}
+        }
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
             .widthIn(max = 680.dp)
+            .imePadding()
     ) {
         LazyColumn(
             state = listState,

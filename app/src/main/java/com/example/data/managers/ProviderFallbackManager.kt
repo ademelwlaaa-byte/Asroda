@@ -645,7 +645,9 @@ class ProviderFallbackManager(
                 tools = tools,
                 executionMode = ExecutionMode.NARRATIVE
             )
-            val clean = EmochiRepository.cleanEmotionTags(nonStream.text).ifBlank { nonStream.text.trim() }
+            val clean = com.example.util.ResponseSanitizer.stripAllInternalProtocolBlocks(
+                EmochiRepository.cleanEmotionTags(nonStream.text)
+            ).trim()
             onFirstToken()
             onVisibleDelta(clean, false)
             return StreamResult(
@@ -692,11 +694,11 @@ class ProviderFallbackManager(
                     .connectTimeout(30_000L, java.util.concurrent.TimeUnit.MILLISECONDS)
                     .writeTimeout(30_000L, java.util.concurrent.TimeUnit.MILLISECONDS)
                     .readTimeout(
-                        if (timeoutCfg.strictEnabled) timeoutCfg.readTimeoutMs else 60_000L,
+                        if (timeoutCfg.strictEnabled) timeoutCfg.readTimeoutMs else 180_000L,
                         java.util.concurrent.TimeUnit.MILLISECONDS
                     )
                     .callTimeout(
-                        240_000L, // 4-min ceiling prevents hung proxy sockets without cutting long RP chapters
+                        if (timeoutCfg.strictEnabled) 240_000L else 300_000L,
                         java.util.concurrent.TimeUnit.MILLISECONDS
                     )
                     .build()
@@ -759,7 +761,11 @@ class ProviderFallbackManager(
                             lastThinkingReported = delta.isThinking
                             onVisibleDelta(sanitizer.visibleText, delta.isThinking)
 
-                            if (refusalGuardEnabled && !refusalEarlyDetected && sanitizer.visibleText.length in 90..260) {
+                            if (refusalGuardEnabled &&
+                                idx < candidates.lastIndex &&
+                                !refusalEarlyDetected &&
+                                sanitizer.visibleText.length in 90..260
+                            ) {
                                 val earlyCheck = RefusalDetector.detectOocRefusal(sanitizer.visibleText)
                                 if (earlyCheck.isRefusal) {
                                     refusalEarlyDetected = true

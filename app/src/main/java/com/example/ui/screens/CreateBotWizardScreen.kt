@@ -1447,6 +1447,8 @@ fun CreateBotWizardScreen(
                                                     selectedOpeningTone
                                                 )
                                                 openingMessage = generated.take(1500)
+                                            } catch (ce: kotlinx.coroutines.CancellationException) {
+                                                throw ce
                                             } catch (e: Exception) {
                                                 genError = e.message ?: "Oluşturulamadı."
                                             } finally {

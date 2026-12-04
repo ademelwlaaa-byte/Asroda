@@ -251,8 +251,11 @@ fun EmochiAppMain(viewModel: EmochiViewModel) {
                     val keyChars = remember(currentBot.keyCharactersJson) {
                         viewModel.repository.parseKeyCharacters(currentBot.keyCharactersJson)
                     }
-                    val effectiveMessages = if (activeMessages.isNotEmpty()) {
-                        activeMessages
+                    val botScopedActiveMessages = remember(activeMessages, currentBot.id) {
+                        activeMessages.filter { it.botId == currentBot.id }
+                    }
+                    val effectiveMessages = if (botScopedActiveMessages.isNotEmpty()) {
+                        botScopedActiveMessages
                     } else {
                         immediateOpeningMessageCache.filter { it.botId == currentBot.id }
                     }

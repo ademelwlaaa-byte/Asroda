@@ -41,7 +41,7 @@ class CastMemberManager(
         fun turkishNameKey(raw: String): String {
             return raw.trim()
                 .lowercase(TURKISH_LOCALE)
-                .replace('\u0307', ' ')
+                .replace("\u0307", "")
                 .replace(WHITESPACE_SPLIT_REGEX, " ")
                 .trim()
         }
@@ -88,6 +88,22 @@ class CastMemberManager(
     }
 
     private val turkishLocale: Locale get() = TURKISH_LOCALE
+
+    private data class PendingCastMention(
+        val canonicalName: String,
+        val role: String,
+        val hitCount: Int,
+        val lastSnippet: String,
+        val lastSeenAtMs: Long
+    )
+
+    // Faz 3.2: 35..54 puanlı borderline adaylar ilk geçişte hemen kadroya dolmaz;
+    // ikinci kez anılıp veya etkileşime girince anında gerçek karakter olarak yükseltilir.
+    private val pendingCastMentions = java.util.concurrent.ConcurrentHashMap<String, MutableMap<String, PendingCastMention>>()
+
+    fun clearPendingMentions(botId: String) {
+        pendingCastMentions.remove(botId)
+    }
 
     fun cleanCharacterNameCandidate(raw: String): String {
         val cleaned = raw
@@ -649,33 +665,116 @@ class CastMemberManager(
         val combinedScanText = listOf(userQuery.trim(), aiReplyText.trim())
             .filter { it.isNotBlank() }
             .joinToString("\n")
+        val existingCast = try { castMemberDao.getCastMembersForBot(botId) } catch (ce: CancellationException) { throw ce } catch (_: Exception) { emptyList() }
         val detectedHits = CastDetectorEngine.detectCandidates(
             combinedText = combinedScanText,
             blacklist = mergedBlacklist
         )
+        val botPending = pendingCastMentions.computeIfAbsent(botId) { java.util.concurrent.ConcurrentHashMap() }
+        val nowMs = System.currentTimeMillis()
+
         for (hit in detectedHits) {
-            if (hit.signalStrength != CastDetectorEngine.SignalStrength.STRONG) continue
             val name = CastDetectorEngine.normalizeTurkishEntityName(cleanCharacterNameCandidate(hit.canonicalName))
             if (name.length < 2) continue
-            val lower = name.lowercase(turkishLocale)
+            val lower = turkishNameKey(name)
             if (handledNames.contains(lower)) continue
             if (dbBlacklisted.contains(lower) || dbBlacklisted.any { CastDetectorEngine.isLikelyAlias(name, it) }) continue
             if (bot != null && isMainOrUserCharacter(name, bot)) continue
-            handledNames.add(lower)
 
-            val isExplicitTag = hit.cueSnippet.startsWith("[") || hit.cueSnippet.startsWith("newChars:")
-            val isBorderlineSingleHit = !isExplicitTag &&
-                (hit.role == "Sahnede Konuşan Karakter" || hit.role == "Sahnede Eyleme Geçen Karakter" || hit.role == "Yan Karakter")
+            // Check if this candidate is already in cast_members (including single-name -> full-name surname upgrade!)
+            val matchedExisting = existingCast.firstOrNull { member ->
+                !member.isBlacklisted && (
+                    turkishNameKey(member.name) == lower ||
+                        CastDetectorEngine.matchesMemberOrAlias(name, listOf(hit.rawName), member)
+                    )
+            }
+            if (matchedExisting != null) {
+                handledNames.add(lower)
+                val existingTokens = matchedExisting.name.trim().split(WHITESPACE_SPLIT_REGEX).filter { it.isNotBlank() }
+                val newTokens = name.trim().split(WHITESPACE_SPLIT_REGEX).filter { it.isNotBlank() }
+                if (newTokens.size in 2..3 && newTokens.size > existingTokens.size && CastDetectorEngine.isLikelyAlias(matchedExisting.name, name)) {
+                    promoteCanonicalNameAcrossTables(
+                        botId = botId,
+                        existingName = matchedExisting.name,
+                        newFullName = name,
+                        role = if (hit.role == "Sahnede Konuşan Karakter" || hit.role == "Sahnede Eyleme Geçen Karakter") "" else hit.role,
+                        note = hit.cueSnippet.take(160)
+                    )
+                } else {
+                    ensureSideCharacterRegistered(
+                        botId = botId,
+                        rawCharacterName = name,
+                        role = if (hit.role == "Sahnede Konuşan Karakter" || hit.role == "Sahnede Eyleme Geçen Karakter") "Yan Karakter" else hit.role,
+                        cueSentence = hit.cueSnippet.ifBlank { aiReplyText.take(200) },
+                        bot = bot
+                    )
+                }
+                botPending.remove(lower)
+                continue
+            }
 
-            ensureSideCharacterRegistered(
-                botId = botId,
-                rawCharacterName = name,
-                role = if (hit.role == "Sahnede Konuşan Karakter" || hit.role == "Sahnede Eyleme Geçen Karakter") "Yan Karakter" else hit.role,
-                cueSentence = hit.cueSnippet.ifBlank { aiReplyText.take(200) },
-                bot = bot,
-                confidence = if (isBorderlineSingleHit) 65 else null,
-                pendingConfirmation = if (isBorderlineSingleHit) true else null
+            if (hit.signalStrength != CastDetectorEngine.SignalStrength.STRONG) continue
+            val priorPending = botPending[lower]
+            val sig = CastDetectorEngine.scoreNarrativeSignificance(
+                candidateName = name,
+                fullTurnText = combinedScanText,
+                userQuery = userQuery,
+                appearanceCount = 1 + (priorPending?.hitCount ?: 0),
+                inferredRole = hit.role,
+                priorPendingHits = priorPending?.hitCount ?: 0
             )
+            val resolvedRole = if (hit.role == "Sahnede Konuşan Karakter" || hit.role == "Sahnede Eyleme Geçen Karakter") "Yan Karakter" else hit.role
+
+            when (sig.decision) {
+                CastDetectorEngine.CastDecision.REJECT -> {
+                    // Extras, similes ("Einstein gibi"), or distant anecdotes never enter cast_members
+                    continue
+                }
+                CastDetectorEngine.CastDecision.BUFFER_PENDING -> {
+                    val newHits = (priorPending?.hitCount ?: 0) + 1
+                    if (newHits >= 2) {
+                        botPending.remove(lower)
+                        handledNames.add(lower)
+                        ensureSideCharacterRegistered(
+                            botId = botId,
+                            rawCharacterName = name,
+                            role = resolvedRole,
+                            cueSentence = hit.cueSnippet.ifBlank { aiReplyText.take(200) },
+                            bot = bot,
+                            confidence = maxOf(sig.score + 15, 65).coerceAtMost(95),
+                            pendingConfirmation = false
+                        )
+                    } else {
+                        botPending[lower] = PendingCastMention(
+                            canonicalName = name,
+                            role = resolvedRole,
+                            hitCount = newHits,
+                            lastSnippet = hit.cueSnippet.ifBlank { aiReplyText.take(160) },
+                            lastSeenAtMs = nowMs
+                        )
+                        // Cap pending buffer per bot to avoid unbounded growth
+                        if (botPending.size > 40) {
+                            botPending.entries
+                                .sortedBy { it.value.lastSeenAtMs }
+                                .take(botPending.size - 30)
+                                .forEach { botPending.remove(it.key) }
+                        }
+                    }
+                }
+                CastDetectorEngine.CastDecision.PROMOTE -> {
+                    botPending.remove(lower)
+                    handledNames.add(lower)
+                    ensureSideCharacterRegistered(
+                        botId = botId,
+                        rawCharacterName = name,
+                        role = resolvedRole,
+                        cueSentence = hit.cueSnippet.ifBlank { aiReplyText.take(200) },
+                        bot = bot,
+                        confidence = sig.score.coerceIn(55, 95),
+                        pendingConfirmation = sig.score < 70
+                    )
+                }
+            }
         }
     }
 

@@ -22,6 +22,7 @@ data class PendingUtilityTurn(
     val sourceMessageId: String? = null,
     val isOocMeta: Boolean = false,
     val storyDayIndex: Long = 1L,
+    val storySceneTime: String = "",
     val createdAtMs: Long = System.currentTimeMillis()
 )
 
@@ -130,6 +131,7 @@ class UtilityAiCoordinator(
 
             val capturedGen = currentGeneration(botId)
             val job = scope.launch {
+                val selfJob = kotlin.coroutines.coroutineContext[Job]
                 try {
                     while (true) {
                         if (!isGenerationCurrent(botId, capturedGen)) break
@@ -156,7 +158,9 @@ class UtilityAiCoordinator(
                 } finally {
                     synchronized(lock) {
                         val q = pendingTurnBuffer[botId]
-                        if (q == null || q.isEmpty() || !isGenerationCurrent(botId, capturedGen)) {
+                        if ((q == null || q.isEmpty() || !isGenerationCurrent(botId, capturedGen)) &&
+                            activeJobs[botId] === selfJob
+                        ) {
                             activeJobs.remove(botId)
                         }
                     }

@@ -244,37 +244,7 @@ class EmochiRepository(
         @JvmStatic
         fun cleanEmotionTags(rawText: String): String {
             if (rawText.isBlank()) return ""
-            var result = rawText
-
-            result = result
-                .replace(Regex("""(?is)<think>.*?</think>"""), "")
-                .replace(Regex("""(?is)<reasoning>.*?</reasoning>"""), "")
-                // Unclosed / truncated trailing reasoning or internal state tags (zero tag leakage)
-                .replace(Regex("""(?is)<think>.*$"""), "")
-                .replace(Regex("""(?is)<reasoning>.*$"""), "")
-                // Remove paired character emotion blocks
-                .replace(Regex("""(?is)\[\[?CHARACTER_EMOTION[:\s][^\]]*\]\]?.*?\[\[?/(?:CHARACTER_EMOTION|CHARACTER)[^\]]*\]\]?"""), "")
-                .replace(Regex("""(?is)\[\[?WORLD_ATMOSPHERE[:\s][^\]]*\]\]?.*?\[\[?/(?:WORLD_ATMOSPHERE)[^\]]*\]\]?"""), "")
-                .replace(Regex("""(?is)\[\[?EMOTION_UPDATE[:\s][^\]]*\]\]?.*?\[\[?/(?:EMOTION_UPDATE)[^\]]*\]\]?"""), "")
-                // Remove any opening, closing, or standalone tags for CHARACTER_EMOTION, CAST_MEMBER, etc.
-                .replace(Regex("""(?is)\[\[?/?(?:CHARACTER_EMOTION|CAST_MEMBER|CHARACTER|WORLD_ATMOSPHERE|EMOTION_UPDATE)(?::\s*[^\]\n]+)?\]\]?"""), "")
-                // Remove balanced [[STATE_JSON ...]] blocks even when JSON contains nested objects/arrays
-                .replace(Regex("""(?is)\[\[STATE_JSON\s*\{[\s\S]*?\}\s*\]\]"""), "")
-                .replace(Regex("""(?is)\[\[STATE\s+affectionScore=.*?\]\]"""), "")
-                .replace(Regex("""(?is)\[\[STATE[\s\S]*?\]\]"""), "")
-                .replace(Regex("""(?is)\[\[MEMORY_SAVE[\s\S]*?\]\]"""), "")
-                .replace(Regex("""(?is)\[ACTIVE_MEMORY_CALL:[^\n\]]*\]"""), "")
-                .replace(Regex("""(?is)\[ACTIVE_MEMORY_CALL:[\s\S]*?\)\]"""), "")
-                // Strip unclosed / truncated single-line or trailing protocol blocks WITHOUT eating narrative paragraphs below
-                .replace(Regex("""(?im)^[ \t]*\[\[STATE_JSON[^\n]*$"""), "")
-                .replace(Regex("""(?im)^[ \t]*\[\[STATE[^\n]*$"""), "")
-                .replace(Regex("""(?im)^[ \t]*\[ACTIVE_MEMORY_CALL[^\n]*$"""), "")
-                .replace(Regex("""(?is)\[\[STATE_JSON[\s\S]*$"""), "")
-                .replace(Regex("""(?is)\[\[STATE[\s\S]*$"""), "")
-                .replace(Regex("""(?is)\[\[?CHARACTER_EMOTION[\s\S]*$"""), "")
-                .replace(Regex("""(?is)\[ACTIVE_MEMORY_CALL[\s\S]*$"""), "")
-                .replace(Regex("""(?is)```(?:json)?\s*\{.*?"primary_emotions".*?\}\s*```"""), "")
-                .replace(Regex("""(?is)```(?:json)?\s*\{.*?"primary_emotion".*?\}\s*```"""), "")
+            val result = com.example.util.ResponseSanitizer.stripAllInternalProtocolBlocks(rawText)
 
             val cleanLines = result.lines().filterNot { line ->
                 val trimmed = line.trim().trimStart('-', '*', '•', '>', ' ', '"', '\'').trim()
@@ -816,6 +786,19 @@ class EmochiRepository(
         val decayResult: EmotionEngine.DecayResult?
     )
 
+    data class TimelineRecalibrationResult(
+        val updatedBot: BotEntity,
+        val previousDay: Long,
+        val newDay: Long,
+        val previousSceneTime: String,
+        val newSceneTime: String,
+        val newCalendarDate: String,
+        val scannedMessageCount: Int,
+        val updatedEventCount: Int,
+        val usedAi: Boolean,
+        val reason: String
+    )
+
     data class EmotionalRegulationOutput(
         val isRegulationActive: Boolean,
         val rawDelta: Int,
@@ -947,6 +930,26 @@ class EmochiRepository(
             },
             finalizeTurnRollbackSnapshot = { botId, messageId ->
                 botLifecycleManager.finalizeTurnRollbackSnapshot(botId, messageId)
+            },
+            consumeLayer1TimeUpdateFlag = { botId ->
+                emotionAndTimeCoordinator.consumeLayer1TimeUpdateFlag(botId)
+            },
+            getTurnsSinceLastTimeChange = { botId ->
+                emotionAndTimeCoordinator.getTurnsSinceLastTimeChange(botId)
+            },
+            recordNoTimeChangeTurn = { botId ->
+                emotionAndTimeCoordinator.recordNoTimeChangeTurn(botId)
+            },
+            applyHybridTimeUpdate = { botId, deltaDays, newSceneTime, sourceMessageId ->
+                val result = emotionAndTimeCoordinator.advanceStoryTime(
+                    botId = botId,
+                    deltaDays = deltaDays,
+                    newSceneTime = newSceneTime
+                )
+                if (result != null && !sourceMessageId.isNullOrBlank()) {
+                    botLifecycleManager.syncMessageVersionPostTimeState(botId, sourceMessageId)
+                }
+                result != null
             }
         )
     }
@@ -2002,6 +2005,17 @@ class EmochiRepository(
         newSceneTime = newSceneTime,
         currentEmotionOverride = currentEmotionOverride
     )
+
+    suspend fun recalibrateTimelineFromAllMessages(
+        botId: String
+    ): TimelineRecalibrationResult? {
+        val result = emotionAndTimeCoordinator.recalibrateTimelineFromAllMessages(botId)
+        if (result != null) {
+            managers.memoryRetrievalManager.invalidateBotCache(botId)
+            autoBackupToStorage()
+        }
+        return result
+    }
 
     suspend fun parseAndApplyEmotionUpdates(
         botId: String,

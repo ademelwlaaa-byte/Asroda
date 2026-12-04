@@ -115,6 +115,12 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
+import com.example.ui.components.MorCamGlassTextField
 import com.example.ui.viewmodel.EmochiViewModel
 import kotlinx.coroutines.delay
 
@@ -1711,7 +1717,8 @@ internal fun ChatSceneImageFullscreenDialog(
 }
 
 /**
- * Handles smooth IME-open scroll and action-menu/reaction-picker overflow scroll in ChatScreen.
+ * Handles gentle action-menu/reaction-picker overflow reveal in ChatScreen.
+ * Phase 6: NEVER auto-scrolls the timeline to the bottom when the keyboard (IME) opens.
  */
 @Composable
 internal fun ChatImeAndMenuScrollEffects(
@@ -1725,17 +1732,8 @@ internal fun ChatImeAndMenuScrollEffects(
     reactionPickerMessageId: String?
 ) {
     val density = LocalDensity.current
-    LaunchedEffect(isImeVisible) {
-        if (isImeVisible && (reactionPickerMessageId ?: expandedMenuMessageId ?: expandedUserMenuMessageId) == null) {
-            val totalItems = (if (hasLoadOlderHeader) 1 else 0) + validMessagesCount + if (isSending) 1 else 0
-            if (totalItems > 0) {
-                delay(90)
-                try { listState.animateScrollToItem(totalItems - 1) } catch (_: Exception) {}
-            }
-        }
-    }
 
-    LaunchedEffect(expandedMenuMessageId, expandedUserMenuMessageId, reactionPickerMessageId, isImeVisible) {
+    LaunchedEffect(expandedMenuMessageId, expandedUserMenuMessageId, reactionPickerMessageId) {
         val targetId = reactionPickerMessageId ?: expandedMenuMessageId ?: expandedUserMenuMessageId ?: return@LaunchedEffect
         delay(110)
         try {
@@ -1746,10 +1744,94 @@ internal fun ChatImeAndMenuScrollEffects(
             val overflowPx = (itemBottom + with(density) { 58.dp.toPx() }) - visibleBottom
             if (overflowPx > 0f) {
                 listState.animateScrollBy(overflowPx, tween(260, easing = FastOutSlowInEasing))
-            } else if (itemBottom > visibleBottom * 0.55f) {
-                listState.animateScrollBy(with(density) { 38.dp.toPx() }, tween(240, easing = FastOutSlowInEasing))
             }
         } catch (_: Exception) {}
+    }
+}
+
+/**
+ * Focused Mor Cam Edit Message Bottom Sheet.
+ * Opens above the chat timeline with full IME insets so the underlying LazyColumn
+ * never jumps, resizes, or loses its reading position (0px layout shift).
+ */
+@Composable
+internal fun ChatEditMessageModal(
+    initialText: String,
+    isUserMessage: Boolean,
+    onDismiss: () -> Unit,
+    onSave: (String) -> Unit
+) {
+    var draftText by remember(initialText) { mutableStateOf(initialText) }
+    val focusRequester = remember { FocusRequester() }
+    val haptic = LocalHapticFeedback.current
+    val trimmed = draftText.trim()
+    val canSave = trimmed.isNotBlank() && trimmed != initialText.trim()
+
+    LaunchedEffect(Unit) {
+        delay(120L)
+        try { focusRequester.requestFocus() } catch (_: Exception) {}
+    }
+
+    MorCamBottomSheetShell(
+        onDismissRequest = onDismiss,
+        title = if (isUserMessage) "Mesajını Düzenle" else "Yanıtı Düzenle",
+        subtitle = "Sohbet akışı kaydırılmadan güvenli olarak güncellenir",
+        icon = Icons.Default.Edit
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 8.dp, bottom = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            MorCamGlassTextField(
+                value = draftText,
+                onValueChange = { draftText = it },
+                placeholder = "Mesaj metnini düzenle...",
+                singleLine = false,
+                minHeight = 140.dp,
+                testTag = "chat_edit_message_input",
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 140.dp, max = 300.dp)
+                    .focusRequester(focusRequester)
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "${draftText.length} karakter",
+                    color = MorCamTokens.LavenderMuted,
+                    fontSize = 11.5.sp,
+                    fontFamily = InterFontFamily
+                )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    MorCamCapsuleButton(
+                        text = "İptal",
+                        onClick = onDismiss,
+                        variant = MorCamButtonVariant.Secondary,
+                        testTag = "chat_edit_message_cancel"
+                    )
+                    MorCamCapsuleButton(
+                        text = "Kaydet",
+                        onClick = {
+                            if (trimmed.isNotBlank()) {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onSave(trimmed)
+                            }
+                        },
+                        enabled = canSave,
+                        variant = MorCamButtonVariant.Primary,
+                        testTag = "chat_edit_message_save"
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -1759,7 +1841,52 @@ internal fun ChatImeAndMenuScrollEffects(
 @Composable
 internal fun ChatCustomBackgroundLayer(bot: BotEntity) {
     val context = LocalContext.current
-    if (bot.chatBgUrl.isNotBlank() && bot.chatBgUrl != "USE_AVATAR" && bot.id != "starter_aetheria" && bot.id != "starter_aiden_stories") {
+    if (bot.chatBgUrl == "USE_AVATAR") {
+        val builtInRes = remember(bot.id, bot.aiName, bot.universeName, bot.scenario) {
+            resolveBuiltInBotAvatarRes(bot)
+        }
+        Box(modifier = Modifier.fillMaxSize()) {
+            if (bot.avatarUrl.isNotBlank()) {
+                val avatarBgRequest = remember(bot.avatarUrl, context) {
+                    ImageRequest.Builder(context)
+                        .data(bot.avatarUrl)
+                        .allowRgb565(true)
+                        .crossfade(250)
+                        .build()
+                }
+                AsyncImage(
+                    model = avatarBgRequest,
+                    contentDescription = "Karakter Portre Arka Planı",
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize(),
+                    alpha = 0.42f
+                )
+            } else if (builtInRes != null) {
+                androidx.compose.foundation.Image(
+                    painter = androidx.compose.ui.res.painterResource(id = builtInRes),
+                    contentDescription = "Karakter Portre Arka Planı",
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize(),
+                    alpha = 0.42f
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(
+                        Brush.verticalGradient(
+                            colors = listOf(
+                                Color(0x99100521),
+                                Color(0x7A16082E),
+                                Color(0xAA0C041A)
+                            )
+                        )
+                    )
+            )
+        }
+        return
+    }
+    if (bot.chatBgUrl.isNotBlank() && bot.id != "starter_aetheria" && bot.id != "starter_aiden_stories") {
         val chatBgRequest = remember(bot.chatBgUrl, context) {
             ImageRequest.Builder(context)
                 .data(bot.chatBgUrl)
