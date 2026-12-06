@@ -301,8 +301,8 @@ fun CreateBotWizardScreen(
     var keyCharactersSerialized by rememberSaveable { mutableStateOf(draftPrefs.getString("keyCharactersSerialized", "[]") ?: "[]") }
     var showPinnedMemorySection by rememberSaveable { mutableStateOf(false) }
 
-    fun saveWizardDraftToPrefs() {
-        draftPrefs.edit()
+    fun saveWizardDraftToPrefs(flushSync: Boolean = false) {
+        val editor = draftPrefs.edit()
             .putString("draftBotId", draftBotId)
             .putInt("stepIdx", stepIdx)
             .putString("mode", mode)
@@ -323,11 +323,12 @@ fun CreateBotWizardScreen(
             .putBoolean("isNsfw", isNsfw)
             .putString("storyStartDate", storyStartDate)
             .putString("keyCharactersSerialized", keyCharactersSerialized)
-            .apply()
+        if (flushSync) editor.commit() else editor.apply()
     }
 
-    fun clearWizardDraftPrefs() {
-        draftPrefs.edit().clear().apply()
+    fun clearWizardDraftPrefs(flushSync: Boolean = false) {
+        val editor = draftPrefs.edit().clear()
+        if (flushSync) editor.commit() else editor.apply()
     }
 
     val keyCharacters = remember(keyCharactersSerialized) {
@@ -358,6 +359,7 @@ fun CreateBotWizardScreen(
     var genError by remember { mutableStateOf<String?>(null) }
     var validationHint by remember { mutableStateOf<String?>(null) }
     var showExitConfirmDialog by remember { mutableStateOf(false) }
+    var draftExplicitlyCleared by remember { mutableStateOf(false) }
 
     val effectiveSubmitting = isSubmitting || localSubmitLock
     val isAnalyzing = baselineAnalysisState is EmochiViewModel.BaselineAnalysisUiState.Loading
@@ -442,6 +444,41 @@ fun CreateBotWizardScreen(
     // Clear soft validation hint whenever user edits inputs or moves steps
     LaunchedEffect(stepIdx, mode, aiName, aiPersonality, universeName, scenario, userCharName, openingMessage, storyStartDate) {
         validationHint = null
+    }
+
+    // Continuous debounced auto-save so typing on any step survives unexpected process death
+    LaunchedEffect(
+        stepIdx, mode, aiName, aiPersonality, avatarUrl, pinnedMemory, scenario, universeName,
+        userCharName, userCharDesc, openingMessage, selectedOpeningTone, writingStyle, intensity,
+        isPublic, enableOoc, isNsfw, storyStartDate, keyCharactersSerialized
+    ) {
+        if (hasUnsavedDraft && !draftExplicitlyCleared) {
+            kotlinx.coroutines.delay(350L)
+            if (hasUnsavedDraft && !draftExplicitlyCleared) {
+                saveWizardDraftToPrefs(flushSync = false)
+            }
+        }
+    }
+
+    // Synchronous disk flush on ON_PAUSE / ON_STOP so pressing Home or switching apps never loses wizard input
+    val wizardLifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    val latestPersistWizardDraft by androidx.compose.runtime.rememberUpdatedState {
+        if (hasUnsavedDraft && !draftExplicitlyCleared && !effectiveSubmitting) {
+            saveWizardDraftToPrefs(flushSync = true)
+        }
+    }
+    androidx.compose.runtime.DisposableEffect(wizardLifecycleOwner) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_PAUSE ||
+                event == androidx.lifecycle.Lifecycle.Event.ON_STOP
+            ) {
+                latestPersistWizardDraft()
+            }
+        }
+        wizardLifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            wizardLifecycleOwner.lifecycle.removeObserver(observer)
+        }
     }
 
     LaunchedEffect(stepIdx) {
@@ -762,10 +799,11 @@ fun CreateBotWizardScreen(
                                     localSubmitLock = false
                                     if (succeeded) {
                                         // Sistem #3: Draft cleared ONLY after atomic DB transaction succeeds
-                                        clearWizardDraftPrefs()
+                                        draftExplicitlyCleared = true
+                                        clearWizardDraftPrefs(flushSync = true)
                                     } else {
                                         // Preserve user work on DB error
-                                        saveWizardDraftToPrefs()
+                                        saveWizardDraftToPrefs(flushSync = true)
                                     }
                                 }
                             }
@@ -1793,7 +1831,7 @@ fun CreateBotWizardScreen(
                             .border(1.dp, Color(0xFFE9D5FF), RoundedCornerShape(50))
                             .clickable {
                                 showExitConfirmDialog = false
-                                saveWizardDraftToPrefs()
+                                saveWizardDraftToPrefs(flushSync = true)
                                 onCancelBaseline()
                                 onBack()
                             }
@@ -1840,7 +1878,8 @@ fun CreateBotWizardScreen(
                                 .border(1.dp, Color(0xCCFDA4AF), RoundedCornerShape(50))
                                 .clickable {
                                     showExitConfirmDialog = false
-                                    clearWizardDraftPrefs()
+                                    draftExplicitlyCleared = true
+                                    clearWizardDraftPrefs(flushSync = true)
                                     onCancelBaseline()
                                     onBack()
                                 }

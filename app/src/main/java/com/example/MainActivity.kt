@@ -72,10 +72,12 @@ class MainActivity : ComponentActivity() {
                     when (event) {
                         Lifecycle.Event.ON_START -> {
                             isAppInForeground = true
+                            viewModel.setAppInForeground(true)
                             lifecycleTick++
                         }
                         Lifecycle.Event.ON_STOP -> {
                             isAppInForeground = false
+                            viewModel.setAppInForeground(false)
                         }
                         else -> Unit
                     }
@@ -156,6 +158,7 @@ fun EmochiAppMain(viewModel: EmochiViewModel) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val botList by viewModel.botList.collectAsStateWithLifecycle()
     val lastMessagePreviewByBotId by viewModel.lastMessagePreviewByBotId.collectAsStateWithLifecycle()
+    val generatingBotIds by viewModel.generatingBotIds.collectAsStateWithLifecycle()
     val userSettings by viewModel.userSettings.collectAsStateWithLifecycle()
 
     AnimatedContent(
@@ -177,6 +180,7 @@ fun EmochiAppMain(viewModel: EmochiViewModel) {
                 BotListScreen(
                     botList = botList,
                     lastMessagePreviewByBotId = lastMessagePreviewByBotId,
+                    generatingBotIds = generatingBotIds,
                     userSettings = userSettings,
                     onOpenBot = { viewModel.openBot(it) },
                     onNewBot = { viewModel.startWizard() },
@@ -240,8 +244,6 @@ fun EmochiAppMain(viewModel: EmochiViewModel) {
                 val currentBot = activeBot?.takeIf { it.id == state.botId }
                     ?: immediateBotCache?.takeIf { it.id == state.botId }
                     ?: botList.firstOrNull { it.id == state.botId }
-                    ?: activeBot
-                    ?: immediateBotCache
 
                 if (currentBot == null) {
                     Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {

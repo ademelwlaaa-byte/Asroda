@@ -128,7 +128,7 @@ fun ChatBranchTreeModal(
                         val isActive = branch.id == activeBotId
                         val isRoot = branch.id == rootId || branch.parentBotId.isBlank()
                         val depth = depthById[branch.id] ?: 0
-                        val msgCount = messageCounts[branch.id] ?: 0
+                        val msgCount: Int? = messageCounts[branch.id]
                         val title = when {
                             isRoot && branch.branchLabel.isBlank() -> "Ana Zaman Çizgisi"
                             branch.branchLabel.isNotBlank() -> branch.branchLabel
@@ -279,21 +279,25 @@ fun ChatBranchTreeModal(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.SpaceBetween
                                 ) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Default.Forum,
-                                            contentDescription = null,
-                                            tint = Color(0xFFBBA4E6),
-                                            modifier = Modifier.size(12.dp)
-                                        )
-                                        Text(
-                                            text = "$msgCount mesaj",
-                                            color = Color(0xFFD8B4FE).copy(alpha = 0.86f),
-                                            fontSize = 11.sp
-                                        )
+                                    if (msgCount != null) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.Forum,
+                                                contentDescription = null,
+                                                tint = Color(0xFFBBA4E6),
+                                                modifier = Modifier.size(12.dp)
+                                            )
+                                            Text(
+                                                text = "$msgCount mesaj",
+                                                color = Color(0xFFD8B4FE).copy(alpha = 0.86f),
+                                                fontSize = 11.sp
+                                            )
+                                        }
+                                    } else {
+                                        Spacer(modifier = Modifier.width(1.dp))
                                     }
                                     if (timeText.isNotBlank()) {
                                         Text(

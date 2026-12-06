@@ -138,6 +138,132 @@ class V34Sprint1ImprovementsTest {
         assertNull("Off-screen last item should signal fallback to scrollToItem", overflow)
     }
 
+    @Test
+    fun chatScrollPolicy_scrollToBottomFab_onlyShowsWhenScrolledAtLeastTwoMessagesAboveBottom() {
+        // At bottom -> hidden
+        assertFalse(
+            ChatScrollPolicy.shouldShowScrollToBottomButton(
+                canScrollForward = true,
+                isAtBottom = true,
+                lastMessageLazyIndex = 19,
+                lastVisibleIndex = 19
+            )
+        )
+        // Reading top of a tall last AI message (last message still visible, 0 messages below) -> hidden
+        assertFalse(
+            ChatScrollPolicy.shouldShowScrollToBottomButton(
+                canScrollForward = true,
+                isAtBottom = false,
+                lastMessageLazyIndex = 19,
+                lastVisibleIndex = 19
+            )
+        )
+        // Only 1 message below viewport -> still hidden
+        assertFalse(
+            ChatScrollPolicy.shouldShowScrollToBottomButton(
+                canScrollForward = true,
+                isAtBottom = false,
+                lastMessageLazyIndex = 19,
+                lastVisibleIndex = 18
+            )
+        )
+        // 2 messages above bottom -> SHOWN
+        assertTrue(
+            ChatScrollPolicy.shouldShowScrollToBottomButton(
+                canScrollForward = true,
+                isAtBottom = false,
+                lastMessageLazyIndex = 19,
+                lastVisibleIndex = 17
+            )
+        )
+        // 3+ messages above bottom -> SHOWN
+        assertTrue(
+            ChatScrollPolicy.shouldShowScrollToBottomButton(
+                canScrollForward = true,
+                isAtBottom = false,
+                lastMessageLazyIndex = 19,
+                lastVisibleIndex = 15
+            )
+        )
+        // Cannot scroll forward -> hidden
+        assertFalse(
+            ChatScrollPolicy.shouldShowScrollToBottomButton(
+                canScrollForward = false,
+                isAtBottom = false,
+                lastMessageLazyIndex = 19,
+                lastVisibleIndex = 15
+            )
+        )
+    }
+
+    @Test
+    fun chatScrollPolicy_findNewlyArrivedMessageIndex_neverMatchesOlderTurn() {
+        val olderMsgs = listOf(
+            com.example.data.local.MessageEntity(id = "u1", botId = "b1", role = "user", text = "Selam"),
+            com.example.data.local.MessageEntity(id = "a1", botId = "b1", role = "assistant", text = "Merhaba"),
+            com.example.data.local.MessageEntity(id = "u2", botId = "b1", role = "user", text = "Nasılsın?"),
+            com.example.data.local.MessageEntity(id = "a2", botId = "b1", role = "assistant", text = "İyiyim")
+        )
+        val preSendIds = olderMsgs.map { it.id }.toSet()
+
+        // Immediately after Send (before new user/AI msgs mount): MUST return -1, never jump back to a1 or u1!
+        assertEquals(-1, ChatScrollPolicy.findNewlyArrivedMessageIndex(olderMsgs, preSendIds, "assistant"))
+        assertEquals(-1, ChatScrollPolicy.findNewlyArrivedMessageIndex(olderMsgs, preSendIds, "user"))
+
+        // After new user message mounts: matches ONLY the new user message; assistant is still -1!
+        val withNewUser = olderMsgs + com.example.data.local.MessageEntity(
+            id = "u3", botId = "b1", role = "user", text = "Devam edelim"
+        )
+        assertEquals(4, ChatScrollPolicy.findNewlyArrivedMessageIndex(withNewUser, preSendIds, "user"))
+        assertEquals(-1, ChatScrollPolicy.findNewlyArrivedMessageIndex(withNewUser, preSendIds, "assistant"))
+
+        // After new AI message mounts: matches ONLY the brand-new AI message!
+        val withNewAi = withNewUser + com.example.data.local.MessageEntity(
+            id = "a3", botId = "b1", role = "assistant", text = "Başlıyoruz...", status = "streaming"
+        )
+        assertEquals(5, ChatScrollPolicy.findNewlyArrivedMessageIndex(withNewAi, preSendIds, "assistant"))
+    }
+
+    @Test
+    fun chatScrollPolicy_aiReplyTopAnchor_revealsBeginningAndStopsAtComfortableTop() {
+        // Short reply growing past bottom with plenty of headroom above top -> reveal full overflow (120px)
+        assertEquals(
+            120f,
+            ChatScrollPolicy.computeAiReplyTopAnchorScrollDeltaPx(
+                bubbleTopPx = 900,
+                bubbleBottomPx = 1120,
+                comfortableTopPx = 220,
+                viewportBottomPx = 1000
+            )
+        )
+
+        // Long reply crossing top reading sweet spot -> cap scroll at remaining headroom (40px) so line 1 stays crisp
+        assertEquals(
+            40f,
+            ChatScrollPolicy.computeAiReplyTopAnchorScrollDeltaPx(
+                bubbleTopPx = 260,
+                bubbleBottomPx = 1300,
+                comfortableTopPx = 220,
+                viewportBottomPx = 1000
+            )
+        )
+
+        // Once line 1 rests at comfortableTop -> 0px movement even as long reply grows below fold!
+        assertEquals(
+            0f,
+            ChatScrollPolicy.computeAiReplyTopAnchorScrollDeltaPx(
+                bubbleTopPx = 220,
+                bubbleBottomPx = 1950,
+                comfortableTopPx = 220,
+                viewportBottomPx = 1000
+            )
+        )
+
+        // Regenerate recovery: if top was clipped above header, pull back to comfortableTop; otherwise 0f
+        assertEquals(-360f, ChatScrollPolicy.computeTopClipRecoveryDeltaPx(bubbleTopPx = -140, comfortableTopPx = 220))
+        assertEquals(0f, ChatScrollPolicy.computeTopClipRecoveryDeltaPx(bubbleTopPx = 260, comfortableTopPx = 220))
+    }
+
     // ── 2. Memory/RAM Cache for AetheriaRefGlassBitmaps ─────────────────────
 
     @Test

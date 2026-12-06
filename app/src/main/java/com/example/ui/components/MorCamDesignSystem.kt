@@ -71,6 +71,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.focus.focusRequester
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
@@ -900,7 +901,10 @@ fun MorCamGlassTextField(
     trailingContent: (@Composable () -> Unit)? = null,
     singleLine: Boolean = true,
     minHeight: Dp = 48.dp,
-    testTag: String? = null
+    testTag: String? = null,
+    focusRequester: androidx.compose.ui.focus.FocusRequester? = null,
+    keyboardOptions: androidx.compose.foundation.text.KeyboardOptions = androidx.compose.foundation.text.KeyboardOptions.Default,
+    keyboardActions: androidx.compose.foundation.text.KeyboardActions = androidx.compose.foundation.text.KeyboardActions.Default
 ) {
     var focused by remember { mutableStateOf(false) }
     val bringIntoViewRequester = remember { BringIntoViewRequester() }
@@ -986,6 +990,8 @@ fun MorCamGlassTextField(
                     value = value,
                     onValueChange = onValueChange,
                     singleLine = singleLine,
+                    keyboardOptions = keyboardOptions,
+                    keyboardActions = keyboardActions,
                     textStyle = TextStyle(
                         fontFamily = InterFontFamily,
                         color = MorCamTokens.SilverLavenderBright,
@@ -995,6 +1001,8 @@ fun MorCamGlassTextField(
                     cursorBrush = SolidColor(MorCamTokens.LavenderSoft),
                     modifier = Modifier
                         .fillMaxWidth()
+                        .heightIn(min = if (singleLine) 22.dp else (minHeight - 24.dp).coerceAtLeast(40.dp))
+                        .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
                         .onFocusChanged { state ->
                             focused = state.isFocused
                             if (state.isFocused) {

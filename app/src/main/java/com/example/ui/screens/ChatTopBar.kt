@@ -675,6 +675,22 @@ internal fun ChatSearchBarAndNavigation(
     val enterMs = if (quick) 80 else 220
     val exitMs = if (quick) 60 else 180
     val safeStarred = starredCount.coerceAtLeast(0)
+    val searchFocusRequester = remember { androidx.compose.ui.focus.FocusRequester() }
+    val keyboardController = androidx.compose.ui.platform.LocalSoftwareKeyboardController.current
+    val focusManager = androidx.compose.ui.platform.LocalFocusManager.current
+
+    androidx.compose.runtime.LaunchedEffect(visible) {
+        if (visible) {
+            kotlinx.coroutines.delay(90L)
+            try {
+                searchFocusRequester.requestFocus()
+                keyboardController?.show()
+            } catch (_: Exception) {}
+        } else {
+            keyboardController?.hide()
+            focusManager.clearFocus(force = true)
+        }
+    }
 
     AnimatedVisibility(
         visible = visible,
@@ -699,6 +715,16 @@ internal fun ChatSearchBarAndNavigation(
                     leadingIcon = Icons.Default.Search,
                     singleLine = true,
                     minHeight = 46.dp,
+                    focusRequester = searchFocusRequester,
+                    keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
+                        imeAction = androidx.compose.ui.text.input.ImeAction.Search
+                    ),
+                    keyboardActions = androidx.compose.foundation.text.KeyboardActions(
+                        onSearch = {
+                            keyboardController?.hide()
+                            focusManager.clearFocus(force = true)
+                        }
+                    ),
                     modifier = Modifier
                         .weight(1f)
                         .aetheriaBackdropBlur(rootSize, blurredBgBitmap, alpha = 0.55f)
@@ -722,7 +748,11 @@ internal fun ChatSearchBarAndNavigation(
                         .aetheriaBackdropBlur(rootSize, blurredBgBitmap, alpha = 0.62f)
                         .background(StarredPillBgBrush)
                         .border(BorderStroke(1.dp, StarredPillBorderBrush), TopBarPillShape)
-                        .clickable(onClick = onOpenStarredSheet)
+                        .clickable {
+                            keyboardController?.hide()
+                            focusManager.clearFocus(force = true)
+                            onOpenStarredSheet()
+                        }
                         .padding(horizontal = 12.dp)
                         .testTag("chat_search_starred_button"),
                     verticalAlignment = Alignment.CenterVertically,
@@ -780,7 +810,11 @@ internal fun ChatSearchBarAndNavigation(
                                     .clip(CircleShape)
                                     .background(Color(0x664C1D95))
                                     .border(0.85.dp, Color(0xAAD8B4FE), CircleShape)
-                                    .clickable(onClick = onPrevMatch)
+                                    .clickable {
+                                        keyboardController?.hide()
+                                        focusManager.clearFocus(force = true)
+                                        onPrevMatch()
+                                    }
                                     .testTag("chat_search_prev_button"),
                                 contentAlignment = Alignment.Center
                             ) {
@@ -797,7 +831,11 @@ internal fun ChatSearchBarAndNavigation(
                                     .clip(CircleShape)
                                     .background(Color(0x664C1D95))
                                     .border(0.85.dp, Color(0xAAD8B4FE), CircleShape)
-                                    .clickable(onClick = onNextMatch)
+                                    .clickable {
+                                        keyboardController?.hide()
+                                        focusManager.clearFocus(force = true)
+                                        onNextMatch()
+                                    }
                                     .testTag("chat_search_next_button"),
                                 contentAlignment = Alignment.Center
                             ) {

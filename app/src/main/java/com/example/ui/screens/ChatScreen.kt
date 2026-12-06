@@ -87,17 +87,37 @@ fun ChatScreen(
     onStopGeneration: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
     var inputText by remember(bot.id) {
         mutableStateOf(com.example.util.ChatDraftStore.loadDraft(context, bot.id))
     }
     val latestInputText by androidx.compose.runtime.rememberUpdatedState(inputText)
     LaunchedEffect(bot.id, inputText) {
-        delay(300L)
+        delay(180L)
         com.example.util.ChatDraftStore.saveDraft(context, bot.id, inputText)
     }
-    DisposableEffect(bot.id) {
+    DisposableEffect(bot.id, lifecycleOwner) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_PAUSE ||
+                event == androidx.lifecycle.Lifecycle.Event.ON_STOP
+            ) {
+                com.example.util.ChatDraftStore.saveDraft(
+                    context = context,
+                    botId = bot.id,
+                    rawText = latestInputText,
+                    flushSync = true
+                )
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
-            com.example.util.ChatDraftStore.saveDraft(context, bot.id, latestInputText)
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            com.example.util.ChatDraftStore.saveDraft(
+                context = context,
+                botId = bot.id,
+                rawText = latestInputText,
+                flushSync = true
+            )
         }
     }
     var showBotSettings by remember(bot.id) { mutableStateOf(false) }
@@ -131,7 +151,7 @@ fun ChatScreen(
     var localSearchQuery by remember(bot.id) { mutableStateOf("") }
     var activeMilestone by remember(bot.id) { mutableStateOf<MilestoneEntity?>(null) }
 
-    val listState = rememberLazyListState()
+    val listState = remember(bot.id) { androidx.compose.foundation.lazy.LazyListState() }
     val coroutineScope = rememberCoroutineScope()
     val viewModel: EmochiViewModel = viewModel()
     val haptic = androidx.compose.ui.platform.LocalHapticFeedback.current
@@ -176,9 +196,10 @@ fun ChatScreen(
         }
     }
 
-    // Sistem #18: Auto-dismiss milestone celebration after 4.5s
-    LaunchedEffect(Unit) {
+    // Sistem #18: Auto-dismiss milestone celebration after 4.5s (strictly scoped to active bot)
+    LaunchedEffect(bot.id) {
         viewModel.milestoneEvent.collect { milestone ->
+            if (milestone.botId != bot.id) return@collect
             activeMilestone = milestone
             delay(4500L)
             if (activeMilestone?.id == milestone.id) {
@@ -216,12 +237,22 @@ fun ChatScreen(
         messages.filter { (it.text.isNotBlank() || it.status == "streaming") && !it.id.contains("_ref_msg_") }
     }
 
-    // 20-message windowed pagination + auto-collapse for messages > 5 from bottom
+    // 20-message windowed pagination + stable top anchor while chatting
     val chatPageSize = 20
     var visibleMessageLimit by remember(bot.id) { mutableIntStateOf(chatPageSize) }
+    var prevRawMessageCount by remember(bot.id) { mutableIntStateOf(rawValidMessages.size) }
     var expandedOldMessageIds by remember(bot.id) { mutableStateOf(emptySet<String>()) }
     var pendingPrependAnchorIndex by remember(bot.id) { mutableStateOf<Int?>(null) }
     var pendingSnapToBottomAfterCollapse by remember(bot.id) { mutableStateOf(false) }
+
+    LaunchedEffect(bot.id, rawValidMessages.size) {
+        val delta = rawValidMessages.size - prevRawMessageCount
+        if (delta > 0 && prevRawMessageCount > 0 && rawValidMessages.size > visibleMessageLimit) {
+            // Keep the top window anchor stable as new turns arrive so LazyColumn never drops index 0 mid-turn
+            visibleMessageLimit += delta
+        }
+        prevRawMessageCount = rawValidMessages.size
+    }
 
     val hiddenOlderCount = (rawValidMessages.size - visibleMessageLimit).coerceAtLeast(0)
     val paginatedValidMessages = remember(rawValidMessages, visibleMessageLimit) {
@@ -232,20 +263,12 @@ fun ChatScreen(
 
     LaunchedEffect(pendingPrependAnchorIndex, paginatedValidMessages.size) {
         val anchorIdx = pendingPrependAnchorIndex ?: return@LaunchedEffect
+        androidx.compose.runtime.withFrameNanos { }
         try {
             val clamped = anchorIdx.coerceIn(0, (listState.layoutInfo.totalItemsCount - 1).coerceAtLeast(0))
             listState.scrollToItem(clamped)
         } catch (_: Exception) {}
         pendingPrependAnchorIndex = null
-    }
-
-    LaunchedEffect(pendingSnapToBottomAfterCollapse, paginatedValidMessages.size) {
-        if (!pendingSnapToBottomAfterCollapse) return@LaunchedEffect
-        val totalItems = (if (hasLoadOlderHeader) 1 else 0) + paginatedValidMessages.size + if (isSending) 1 else 0
-        if (totalItems > 0) {
-            try { listState.scrollToItem(totalItems - 1) } catch (_: Exception) {}
-        }
-        pendingSnapToBottomAfterCollapse = false
     }
 
     var highlightedMessageId by remember(bot.id) { mutableStateOf<String?>(null) }
@@ -269,10 +292,11 @@ fun ChatScreen(
     LaunchedEffect(bot.id) { viewModel.loadStarredMessages() }
     LaunchedEffect(bot.id, messages.size) { viewModel.checkForPendingCastMembers(bot.id, messages.size) }
 
-    LaunchedEffect(searchResults, localSearchQuery) {
-        if (showSearchBar && localSearchQuery.isNotBlank() && searchResults.isNotEmpty()) {
+    val searchResultIds = remember(searchResults) { searchResults.map { it.id } }
+    LaunchedEffect(searchResultIds, localSearchQuery) {
+        if (showSearchBar && localSearchQuery.isNotBlank() && searchResultIds.isNotEmpty()) {
             activeSearchIndex = 0
-            jumpToMessageById(searchResults[0].id)
+            jumpToMessageById(searchResultIds[0])
         }
     }
 
@@ -280,6 +304,7 @@ fun ChatScreen(
         val targetId = pendingJumpMessageId ?: return@LaunchedEffect
         val idxInVisible = paginatedValidMessages.indexOfFirst { it.id == targetId }
         if (idxInVisible >= 0) {
+            androidx.compose.runtime.withFrameNanos { }
             val lazyIdx = idxInVisible + if (hasLoadOlderHeader) 1 else 0
             try { listState.animateScrollToItem(lazyIdx) } catch (_: Exception) {
                 try { listState.scrollToItem(lazyIdx) } catch (_: Exception) {}
@@ -322,11 +347,12 @@ fun ChatScreen(
         }
     }
 
+    var isUserDraggingList by remember(bot.id) { mutableStateOf(false) }
     var isStickyToBottom by remember(bot.id) { mutableStateOf(true) }
-    LaunchedEffect(isChatAtBottom, listState.isScrollInProgress) {
+    LaunchedEffect(isChatAtBottom, isUserDraggingList) {
         isStickyToBottom = com.example.util.ChatScrollPolicy.nextStickyState(
             currentSticky = isStickyToBottom,
-            isUserScrollInProgress = listState.isScrollInProgress,
+            isUserScrollInProgress = isUserDraggingList,
             isAtBottom = isChatAtBottom
         )
     }
@@ -354,6 +380,7 @@ fun ChatScreen(
                 } else {
                     listState.scrollToItem(total - 1)
                 }
+                androidx.compose.runtime.withFrameNanos { }
                 val updatedInfo = listState.layoutInfo
                 val updatedLast = updatedInfo.visibleItemsInfo.lastOrNull()
                 val updatedEnd = updatedInfo.viewportEndOffset - updatedInfo.afterContentPadding
@@ -367,20 +394,16 @@ fun ChatScreen(
                     listState.scrollBy(extraOverflow)
                 }
             }
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
         } catch (_: Exception) {}
     }
 
-    LaunchedEffect(isChatAtBottom, listState.isScrollInProgress, visibleMessageLimit, expandedOldMessageIds.size, pendingJumpMessageId, highlightedMessageId, showSearchBar) {
-        if (isChatAtBottom && !listState.isScrollInProgress && pendingJumpMessageId == null && highlightedMessageId == null && !showSearchBar) {
-            delay(180)
-            if (isChatAtBottom && !listState.isScrollInProgress && pendingJumpMessageId == null && highlightedMessageId == null && !showSearchBar) {
-                if (expandedOldMessageIds.isNotEmpty()) expandedOldMessageIds = emptySet()
-                if (visibleMessageLimit > chatPageSize) {
-                    visibleMessageLimit = chatPageSize
-                    pendingSnapToBottomAfterCollapse = true
-                }
-            }
-        }
+    LaunchedEffect(pendingSnapToBottomAfterCollapse, paginatedValidMessages.size) {
+        if (!pendingSnapToBottomAfterCollapse) return@LaunchedEffect
+        androidx.compose.runtime.withFrameNanos { }
+        scrollToTrueBottom(animate = false)
+        pendingSnapToBottomAfterCollapse = false
     }
 
     val isBookMode = remember(bot) {
@@ -397,28 +420,85 @@ fun ChatScreen(
         }
     }
 
-    // ── Phase 6: User-Controlled Reading & One-Shot Turn Top Scroll ──
-    // 1. Initial entry: align cleanly ONCE so the latest message top (if tall) or bottom (if short) is shown.
-    // 2. On user Send / Continue / Cross-Talk: scroll ONCE so the TOP of the new AI reply is visible.
-    // 3. NEVER auto-scroll during token streaming, on stream finish, on regenerate, or on version switch.
+    // ── User-Controlled Reading & Top-Anchored AI Reply Reveal ──
+    // 1. Initial entry: align cleanly ONCE (bottom for short last msg, crisp top for tall last msg).
+    // 2. On Send / Continue / Cross-Talk / Retry: snapshot ALL pre-send IDs so we NEVER falsely match
+    //    an older message 2-3 turns back; reveal the new user bubble smoothly at bottom, then glide
+    //    the newly mounted AI reply cleanly from its BEGINNING until line 1 rests comfortably below
+    //    the top header & fade mask — then stop completely so long replies stream quietly below fold.
+    // 3. Any real human finger drag (DragInteraction.Start) immediately cancels auto-positioning.
     var hasDoneInitialEntryScroll by remember(bot.id) { mutableStateOf(false) }
     var awaitingNewTurnTopScroll by remember(bot.id) { mutableStateOf(false) }
     var sawSendingDuringAwait by remember(bot.id) { mutableStateOf(false) }
-    var preSendLastAssistantId by remember(bot.id) { mutableStateOf<String?>(null) }
-    var preSendLastUserId by remember(bot.id) { mutableStateOf<String?>(null) }
+    var preSendMessageIds by remember(bot.id) { mutableStateOf<Set<String>>(emptySet()) }
     var didScrollToPendingUserMsg by remember(bot.id) { mutableStateOf(false) }
+    var activeReplyAnchorMsgId by remember(bot.id) { mutableStateOf<String?>(null) }
+    var pendingRecoverRegenTopMsgId by remember(bot.id) { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(bot.id, listState) {
+        listState.interactionSource.interactions.collect { interaction ->
+            when (interaction) {
+                is androidx.compose.foundation.interaction.DragInteraction.Start -> {
+                    isUserDraggingList = true
+                    awaitingNewTurnTopScroll = false
+                    activeReplyAnchorMsgId = null
+                    pendingRecoverRegenTopMsgId = null
+                    didScrollToPendingUserMsg = false
+                    sawSendingDuringAwait = false
+                }
+                is androidx.compose.foundation.interaction.DragInteraction.Stop,
+                is androidx.compose.foundation.interaction.DragInteraction.Cancel -> {
+                    isUserDraggingList = false
+                }
+            }
+        }
+    }
+
+    fun dismissInlinePopups() {
+        expandedMenuMessageId = null
+        expandedUserMenuMessageId = null
+        reactionPickerMessageId = null
+    }
+
+    fun clearTurnScrollTracking() {
+        awaitingNewTurnTopScroll = false
+        sawSendingDuringAwait = false
+        didScrollToPendingUserMsg = false
+        activeReplyAnchorMsgId = null
+        pendingRecoverRegenTopMsgId = null
+    }
 
     fun markAwaitingNewTurnScroll() {
-        preSendLastAssistantId = rawValidMessages.lastOrNull { it.role == "assistant" }?.id
-        preSendLastUserId = rawValidMessages.lastOrNull { it.role == "user" }?.id
+        preSendMessageIds = rawValidMessages.map { it.id }.toSet()
         didScrollToPendingUserMsg = false
         sawSendingDuringAwait = false
+        activeReplyAnchorMsgId = null
+        pendingRecoverRegenTopMsgId = null
         awaitingNewTurnTopScroll = true
     }
 
-    LaunchedEffect(bot.id, paginatedValidMessages.size) {
+    fun markRegenerateTopAnchor() {
+        val targetAiId = rawValidMessages.lastOrNull { it.role == "assistant" }?.id
+        if (targetAiId != null) {
+            awaitingNewTurnTopScroll = false
+            didScrollToPendingUserMsg = false
+            sawSendingDuringAwait = false
+            activeReplyAnchorMsgId = targetAiId
+            pendingRecoverRegenTopMsgId = targetAiId
+        } else {
+            markAwaitingNewTurnScroll()
+        }
+    }
+
+    val screenDensity = androidx.compose.ui.platform.LocalDensity.current
+    val latestIsSending by androidx.compose.runtime.rememberUpdatedState(isSending)
+    val latestPaginatedMessages by androidx.compose.runtime.rememberUpdatedState(paginatedValidMessages)
+    val latestHasLoadOlderHeader by androidx.compose.runtime.rememberUpdatedState(hasLoadOlderHeader)
+
+    LaunchedEffect(bot.id, paginatedValidMessages.isNotEmpty()) {
         if (!hasDoneInitialEntryScroll && paginatedValidMessages.isNotEmpty()) {
             val totalLazy = (if (hasLoadOlderHeader) 1 else 0) + paginatedValidMessages.size + if (isSending) 1 else 0
+            val lastMsg = paginatedValidMessages.lastOrNull()
             val lastMsgIdx = com.example.util.ChatScrollPolicy.computeNewTurnTopScrollIndex(
                 hasLoadOlderHeader = hasLoadOlderHeader,
                 messageIndexInVisible = paginatedValidMessages.lastIndex,
@@ -427,56 +507,56 @@ fun ChatScreen(
             if (lastMsgIdx != null) {
                 try {
                     listState.scrollToItem(lastMsgIdx)
-                    kotlinx.coroutines.yield()
+                    androidx.compose.runtime.withFrameNanos { }
                     val layoutInfo = listState.layoutInfo
                     val lastItem = layoutInfo.visibleItemsInfo.find { it.index == lastMsgIdx }
                     val viewportHeight = (layoutInfo.viewportEndOffset - layoutInfo.afterContentPadding) -
                         (layoutInfo.viewportStartOffset + layoutInfo.beforeContentPadding)
-                    // If the last message fits comfortably within the viewport, align bottom cleanly;
-                    // if it's taller than the viewport, stay at its TOP so reading starts naturally from line 1.
-                    if (lastItem != null && viewportHeight > 0 && lastItem.size <= viewportHeight) {
+                    if (lastItem == null || viewportHeight <= 0 || lastItem.size <= viewportHeight) {
                         scrollToTrueBottom(animate = false)
                     }
+                    // If the user re-entered while this bot is actively streaming in the background,
+                    // smoothly attach our top-anchored reply reveal to the live streaming message.
+                    if (isSending && lastMsg != null && lastMsg.role == "assistant" && lastMsg.status == "streaming") {
+                        activeReplyAnchorMsgId = lastMsg.id
+                    }
+                } catch (ce: kotlinx.coroutines.CancellationException) {
+                    throw ce
                 } catch (_: Exception) {}
             }
             hasDoneInitialEntryScroll = true
         }
     }
 
-    LaunchedEffect(paginatedValidMessages, awaitingNewTurnTopScroll, hasLoadOlderHeader, isSending) {
+    // Track new user turn & hand off to the AI reply top-anchor observer as soon as the new AI bubble mounts
+    LaunchedEffect(
+        bot.id,
+        awaitingNewTurnTopScroll,
+        paginatedValidMessages.size,
+        paginatedValidMessages.lastOrNull()?.id,
+        isSending
+    ) {
         if (!awaitingNewTurnTopScroll || paginatedValidMessages.isEmpty()) return@LaunchedEffect
         if (isSending) {
             sawSendingDuringAwait = true
         }
-        val totalLazy = (if (hasLoadOlderHeader) 1 else 0) + paginatedValidMessages.size + if (isSending) 1 else 0
 
-        // Check if the brand-new assistant reply bubble has mounted (streaming or complete)
-        val newestAiIdxInVisible = paginatedValidMessages.indexOfLast {
-            it.role == "assistant" && it.id != preSendLastAssistantId
-        }
+        // Strict full-set check: ONLY matches a genuinely brand-new assistant message (never an older turn!)
+        val newestAiIdxInVisible = com.example.util.ChatScrollPolicy.findNewlyArrivedMessageIndex(
+            visibleMessages = paginatedValidMessages,
+            preSendMessageIds = preSendMessageIds,
+            role = "assistant"
+        )
         if (newestAiIdxInVisible >= 0) {
-            val targetLazyIdx = com.example.util.ChatScrollPolicy.computeNewTurnTopScrollIndex(
-                hasLoadOlderHeader = hasLoadOlderHeader,
-                messageIndexInVisible = newestAiIdxInVisible,
-                totalLazyItems = totalLazy
-            )
-            if (targetLazyIdx != null && !listState.isScrollInProgress) {
-                try {
-                    listState.animateScrollToItem(targetLazyIdx)
-                } catch (ce: kotlinx.coroutines.CancellationException) {
-                    throw ce
-                } catch (_: Exception) {
-                    try { listState.scrollToItem(targetLazyIdx) } catch (_: Exception) {}
-                }
-            }
-            // One-shot complete: hand 100% scroll control back to the user for streaming & reading!
+            val newAiMsg = paginatedValidMessages[newestAiIdxInVisible]
+            activeReplyAnchorMsgId = newAiMsg.id
             awaitingNewTurnTopScroll = false
             sawSendingDuringAwait = false
             didScrollToPendingUserMsg = false
             return@LaunchedEffect
         }
 
-        // If generation finished/failed/stopped without mounting a new AI bubble, clear the one-shot flag
+        // If generation finished/failed/stopped without mounting a new AI bubble, clear the flag
         if (sawSendingDuringAwait && !isSending) {
             awaitingNewTurnTopScroll = false
             sawSendingDuringAwait = false
@@ -484,27 +564,105 @@ fun ChatScreen(
             return@LaunchedEffect
         }
 
-        // Before the AI reply mounts, bring the newly sent user bubble into view once
-        if (!didScrollToPendingUserMsg) {
-            val newestUserIdxInVisible = paginatedValidMessages.indexOfLast {
-                it.role == "user" && it.id != preSendLastUserId
+        // Smoothly reveal the newly sent user bubble + waiting shimmer at the bottom
+        if (!didScrollToPendingUserMsg && !isUserDraggingList) {
+            val newestUserIdxInVisible = com.example.util.ChatScrollPolicy.findNewlyArrivedMessageIndex(
+                visibleMessages = paginatedValidMessages,
+                preSendMessageIds = preSendMessageIds,
+                role = "user"
+            )
+            if (newestUserIdxInVisible >= 0 || isSending) {
+                didScrollToPendingUserMsg = true
+                androidx.compose.runtime.withFrameNanos { }
+                if (!isUserDraggingList) {
+                    scrollToTrueBottom(animate = true)
+                }
             }
-            if (newestUserIdxInVisible >= 0) {
-                val targetLazyIdx = com.example.util.ChatScrollPolicy.computeNewTurnTopScrollIndex(
-                    hasLoadOlderHeader = hasLoadOlderHeader,
-                    messageIndexInVisible = newestUserIdxInVisible,
-                    totalLazyItems = totalLazy
+        }
+    }
+
+    // Smoothly reveal the active AI reply from its BEGINNING until line 1 rests cleanly below header & fade mask
+    LaunchedEffect(bot.id, activeReplyAnchorMsgId) {
+        val targetId = activeReplyAnchorMsgId ?: return@LaunchedEffect
+        val extraTopBreathingPx = with(screenDensity) { 4.dp.roundToPx() }
+
+        // Wait one layout pass so the newly mounted AI bubble is measured in layoutInfo
+        androidx.compose.runtime.withFrameNanos { }
+
+        if (!isUserDraggingList && listState.layoutInfo.visibleItemsInfo.none { it.key == targetId }) {
+            val idxInVis = latestPaginatedMessages.indexOfFirst { it.id == targetId }
+            if (idxInVis >= 0) {
+                val lazyIdx = idxInVis + if (latestHasLoadOlderHeader) 1 else 0
+                try {
+                    listState.animateScrollToItem(lazyIdx)
+                } catch (ce: kotlinx.coroutines.CancellationException) {
+                    throw ce
+                } catch (_: Exception) {
+                    try { listState.scrollToItem(lazyIdx) } catch (_: Exception) {}
+                }
+                androidx.compose.runtime.withFrameNanos { }
+            }
+        }
+
+        // On regenerate: if the bubble's top was clipped above the header, gently pull line 1 back into view
+        if (!isUserDraggingList && pendingRecoverRegenTopMsgId == targetId) {
+            pendingRecoverRegenTopMsgId = null
+            val info = listState.layoutInfo
+            val aiItem = info.visibleItemsInfo.find { it.key == targetId }
+            if (aiItem != null) {
+                val comfortableTopPx = info.viewportStartOffset + info.beforeContentPadding + extraTopBreathingPx
+                val recoverDelta = com.example.util.ChatScrollPolicy.computeTopClipRecoveryDeltaPx(
+                    bubbleTopPx = aiItem.offset,
+                    comfortableTopPx = comfortableTopPx
                 )
-                if (targetLazyIdx != null && !listState.isScrollInProgress) {
+                if (recoverDelta < -2f) {
                     try {
-                        listState.animateScrollToItem(targetLazyIdx)
+                        listState.scrollBy(recoverDelta)
                     } catch (ce: kotlinx.coroutines.CancellationException) {
                         throw ce
-                    } catch (_: Exception) {
-                        try { listState.scrollToItem(targetLazyIdx) } catch (_: Exception) {}
-                    }
+                    } catch (_: Exception) {}
                 }
-                didScrollToPendingUserMsg = true
+            }
+        }
+
+        androidx.compose.runtime.snapshotFlow {
+            val info = listState.layoutInfo
+            val aiItem = info.visibleItemsInfo.find { it.key == targetId }
+            val comfortableTop = info.viewportStartOffset + info.beforeContentPadding + extraTopBreathingPx
+            val viewportBottom = info.viewportEndOffset - info.afterContentPadding
+            Triple(
+                aiItem?.let { it.offset to (it.offset + it.size) },
+                comfortableTop to viewportBottom,
+                latestIsSending
+            )
+        }.collect { (bubbleBounds, viewportBounds, sendingNow) ->
+            if (isUserDraggingList || activeReplyAnchorMsgId != targetId) {
+                activeReplyAnchorMsgId = null
+                return@collect
+            }
+            if (bubbleBounds != null) {
+                val (bubbleTop, bubbleBottom) = bubbleBounds
+                val (comfortableTop, viewportBottom) = viewportBounds
+                val delta = com.example.util.ChatScrollPolicy.computeAiReplyTopAnchorScrollDeltaPx(
+                    bubbleTopPx = bubbleTop,
+                    bubbleBottomPx = bubbleBottom,
+                    comfortableTopPx = comfortableTop,
+                    viewportBottomPx = viewportBottom
+                )
+                var consumed = 0f
+                if (delta > 2f) {
+                    try {
+                        consumed = listState.scrollBy(delta)
+                    } catch (ce: kotlinx.coroutines.CancellationException) {
+                        throw ce
+                    } catch (_: Exception) {}
+                }
+                val topReachedSweetSpot = bubbleTop <= comfortableTop + 4
+                if (topReachedSweetSpot || (!sendingNow && (delta <= 2f || consumed < 1f))) {
+                    activeReplyAnchorMsgId = null
+                }
+            } else if (!sendingNow) {
+                activeReplyAnchorMsgId = null
             }
         }
     }
@@ -631,13 +789,17 @@ fun ChatScreen(
                         rootSize = rootSize,
                         blurredBgBitmap = blurredBgBitmap,
                         onBackClick = {
-                            expandedMenuMessageId = null
-                            expandedUserMenuMessageId = null
-                            reactionPickerMessageId = null
+                            dismissInlinePopups()
+                            showPlusToolkit = false
                             onBack()
                         },
-                        onQuickProfileClick = { showQuickProfile = true },
+                        onQuickProfileClick = {
+                            dismissInlinePopups()
+                            showQuickProfile = true
+                        },
                         onToggleSearch = {
+                            dismissInlinePopups()
+                            showPlusToolkit = false
                             showSearchBar = !showSearchBar
                             if (!showSearchBar) {
                                 localSearchQuery = ""
@@ -645,7 +807,10 @@ fun ChatScreen(
                                 viewModel.clearSearch()
                             }
                         },
-                        onSettingsClick = { showBotSettings = true },
+                        onSettingsClick = {
+                            dismissInlinePopups()
+                            showBotSettings = true
+                        },
                         onQueryChange = { q ->
                             localSearchQuery = q
                             activeSearchIndex = 0
@@ -692,20 +857,29 @@ fun ChatScreen(
                         blurredBgBitmap = blurredBgBitmap,
                         refGlassBitmaps = refGlassBitmaps,
                         onInputTextChange = { inputText = it },
-                        onTogglePlusToolkit = { showPlusToolkit = !showPlusToolkit },
+                        onTogglePlusToolkit = {
+                            dismissInlinePopups()
+                            showPlusToolkit = !showPlusToolkit
+                        },
                         onDismissPlusToolkit = { showPlusToolkit = false },
                         onOpenStarredSheet = { showStarredSheet = true },
                         onContinueScene = {
+                            dismissInlinePopups()
+                            showPlusToolkit = false
                             markAwaitingNewTurnScroll()
                             if (onContinueScene != null) onContinueScene() else viewModel.continueStoryScene()
                         },
                         onSendMessage = { text ->
-                            com.example.util.ChatDraftStore.clearDraft(context, bot.id)
+                            dismissInlinePopups()
+                            showPlusToolkit = false
+                            com.example.util.ChatDraftStore.clearDraft(context, bot.id, flushSync = true)
                             com.example.util.StorySessionGoalStore.recordTurn(context)
                             markAwaitingNewTurnScroll()
                             onSendMessage(text)
                         },
                         onEditLastMessage = {
+                            dismissInlinePopups()
+                            showPlusToolkit = false
                             validMessages.lastOrNull()?.let { target ->
                                 editingMessageId = target.id
                                 editingText = target.text
@@ -714,6 +888,7 @@ fun ChatScreen(
                         onOpenBackgroundPicker = { showBackgroundPicker = true },
                         onTriggerSendBurst = { sendBurstTrigger += 1 },
                         onStopGeneration = {
+                            clearTurnScrollTracking()
                             if (onStopGeneration != null) onStopGeneration() else viewModel.stopGeneration()
                         },
                         onCopyTranscript = {
@@ -789,6 +964,8 @@ fun ChatScreen(
                         },
                         activeGuestBots = activeGuestBots,
                         onTriggerCrossTalk = {
+                            dismissInlinePopups()
+                            showPlusToolkit = false
                             markAwaitingNewTurnScroll()
                             viewModel.triggerCrossTalkTurn()
                         }
@@ -847,14 +1024,26 @@ fun ChatScreen(
                             onEditingTextChange = { editingText = it },
                             onCancelEdit = { editingMessageId = null },
                             onSaveEdit = { id, text ->
+                                val isEditedUserMsg = rawValidMessages.firstOrNull { it.id == id }?.role == "user"
                                 editingMessageId = null
+                                if (isEditedUserMsg) {
+                                    markAwaitingNewTurnScroll()
+                                }
                                 onEditMessage(id, text)
-                                android.widget.Toast.makeText(context, "Mesaj güncellendi", android.widget.Toast.LENGTH_SHORT).show()
+                                android.widget.Toast.makeText(
+                                    context,
+                                    if (isEditedUserMsg) "Mesaj güncellendi, yeni yanıt üretiliyor..." else "Yanıt güncellendi",
+                                    android.widget.Toast.LENGTH_SHORT
+                                ).show()
                             },
                             onToggleUserMenu = { id ->
+                                expandedMenuMessageId = null
+                                reactionPickerMessageId = null
                                 expandedUserMenuMessageId = if (expandedUserMenuMessageId != id) id else null
                             },
                             onToggleBotMenu = { id ->
+                                expandedUserMenuMessageId = null
+                                reactionPickerMessageId = null
                                 expandedMenuMessageId = if (expandedMenuMessageId != id) id else null
                             },
                             onCloseBotMenu = { expandedMenuMessageId = null },
@@ -871,10 +1060,15 @@ fun ChatScreen(
                             onCopied = { copiedMsgId = it },
                             onContinueScene = {
                                 expandedUserMenuMessageId = null
+                                expandedMenuMessageId = null
                                 markAwaitingNewTurnScroll()
                                 if (onContinueScene != null) onContinueScene() else viewModel.continueStoryScene()
                             },
-                            onRegenerate = onRegenerate,
+                            onRegenerate = {
+                                expandedMenuMessageId = null
+                                markRegenerateTopAnchor()
+                                onRegenerate()
+                            },
                             onSpeakMessage = { id, text ->
                                 if (onSpeakMessage != null) onSpeakMessage(id, text) else onSpeakText?.invoke(text)
                             },
@@ -925,11 +1119,18 @@ fun ChatScreen(
                     }
                     }
 
-                    val showScrollToBottom = remember {
+                    val lastMessageLazyIndex = remember(hasLoadOlderHeader, validMessages.size) {
+                        if (validMessages.isEmpty()) -1
+                        else (if (hasLoadOlderHeader) 1 else 0) + validMessages.lastIndex
+                    }
+                    val showScrollToBottom = remember(lastMessageLazyIndex) {
                         derivedStateOf {
+                            val lastVisibleIdx = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index
                             com.example.util.ChatScrollPolicy.shouldShowScrollToBottomButton(
                                 canScrollForward = listState.canScrollForward,
-                                isAtBottom = isChatAtBottom
+                                isAtBottom = isChatAtBottom,
+                                lastMessageLazyIndex = lastMessageLazyIndex,
+                                lastVisibleIndex = lastVisibleIdx
                             )
                         }
                     }
@@ -937,7 +1138,13 @@ fun ChatScreen(
                     ChatFloatingErrorBanner(
                         errorMessage = errorMessage,
                         topInsetPadding = topInsetPadding,
-                        onRetryFromBanner = onRetryFromBanner,
+                        isSending = isSending,
+                        onRetryFromBanner = onRetryFromBanner?.let { retryFn ->
+                            {
+                                markAwaitingNewTurnScroll()
+                                retryFn()
+                            }
+                        },
                         onClearError = onClearError,
                         modifier = Modifier.align(Alignment.TopCenter)
                     )
@@ -947,7 +1154,10 @@ fun ChatScreen(
                         rootSize = rootSize,
                         blurredBgBitmap = blurredBgBitmap,
                         onClick = {
+                            haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.TextHandleMove)
                             isStickyToBottom = true
+                            activeReplyAnchorMsgId = null
+                            awaitingNewTurnTopScroll = false
                             val totalCount = (if (hasLoadOlderHeader) 1 else 0) + validMessages.size + if (isSending) 1 else 0
                             coroutineScope.launch {
                                 expandedOldMessageIds = emptySet()
@@ -1009,6 +1219,8 @@ fun ChatScreen(
         onDismissRewind = { rewindTargetMessageId = null },
         onConfirmRewind = { idToRewind ->
             rewindTargetMessageId = null
+            dismissInlinePopups()
+            clearTurnScrollTracking()
             onRewindToMessage?.invoke(idToRewind)
         },
         onDismissMilestone = { activeMilestone = null },
@@ -1017,7 +1229,15 @@ fun ChatScreen(
         onDismissStarredSheet = { showStarredSheet = false },
         onJumpToMessage = jumpToMessageById,
         onSaveBotProfile = onSaveBotProfile,
-        onResetChat = onResetChat,
+        onResetChat = { fullReset ->
+            dismissInlinePopups()
+            clearTurnScrollTracking()
+            if (fullReset) {
+                inputText = ""
+                com.example.util.ChatDraftStore.clearDraft(context, bot.id, flushSync = true)
+            }
+            onResetChat(fullReset)
+        },
         onOpenMemoryTimeline = { showMemoryTimeline = true },
         branchTargetMessageId = branchTargetMessageId,
         onDismissBranchDialog = { branchTargetMessageId = null },
@@ -1177,14 +1397,23 @@ fun ChatScreen(
         rawValidMessages.firstOrNull { it.id == editId }
     }
     if (activeEditingMsg != null) {
+        val isEditedUserMsg = activeEditingMsg.role == "user"
         ChatEditMessageModal(
+            messageId = activeEditingMsg.id,
             initialText = editingText.ifBlank { activeEditingMsg.text },
-            isUserMessage = activeEditingMsg.role == "user",
+            isUserMessage = isEditedUserMsg,
             onDismiss = { editingMessageId = null },
             onSave = { updatedText ->
                 editingMessageId = null
+                if (isEditedUserMsg) {
+                    markAwaitingNewTurnScroll()
+                }
                 onEditMessage(activeEditingMsg.id, updatedText)
-                android.widget.Toast.makeText(context, "Mesaj güncellendi", android.widget.Toast.LENGTH_SHORT).show()
+                android.widget.Toast.makeText(
+                    context,
+                    if (isEditedUserMsg) "Mesaj güncellendi, yeni yanıt üretiliyor..." else "Yanıt güncellendi",
+                    android.widget.Toast.LENGTH_SHORT
+                ).show()
             }
         )
     }

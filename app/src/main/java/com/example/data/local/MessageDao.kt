@@ -22,9 +22,10 @@ interface MessageDao {
         "SELECT m.botId AS botId, m.text AS text FROM messages m " +
             "INNER JOIN (" +
             "    SELECT botId, MAX(timestamp) AS maxTs FROM messages " +
-            "    WHERE LENGTH(TRIM(text)) > 0 GROUP BY botId" +
+            "    WHERE LENGTH(TRIM(text)) > 0 AND status != 'streaming' AND id NOT LIKE '%_ref_msg_%' " +
+            "    GROUP BY botId" +
             ") latest ON m.botId = latest.botId AND m.timestamp = latest.maxTs " +
-            "WHERE LENGTH(TRIM(m.text)) > 0"
+            "WHERE LENGTH(TRIM(m.text)) > 0 AND m.status != 'streaming' AND m.id NOT LIKE '%_ref_msg_%'"
     )
     fun getLatestMessagePreviews(): Flow<List<BotLastMessagePreview>>
 

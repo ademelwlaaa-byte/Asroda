@@ -118,6 +118,8 @@ import com.example.ui.components.MorCamGlassCard
 import com.example.ui.components.MorCamGlassTextField
 import com.example.ui.components.MorCamTokens
 import com.example.ui.theme.DisplaySerifFontFamily
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import com.example.ui.theme.LiterarySerifFontFamily
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -1227,6 +1229,10 @@ internal fun ChatBotMessageItem(
         }
     }
 
+    val isThisMsgActivelyStreaming by remember(msg.id, streamingMsgIdFlow) {
+        streamingMsgIdFlow.map { it == msg.id }.distinctUntilChanged()
+    }.collectAsStateWithLifecycle(initialValue = msg.status == "streaming")
+
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -1236,7 +1242,7 @@ internal fun ChatBotMessageItem(
             modifier = Modifier
                 .fillMaxWidth()
                 .cosmicBorderBreathing(
-                    enabled = isSending && isLastMessage,
+                    enabled = isSending && (isThisMsgActivelyStreaming || msg.status == "streaming"),
                     cornerRadius = 24.dp,
                     glowColor = emotionAuraColor,
                     minAlpha = 0.14f,
@@ -2090,11 +2096,17 @@ internal fun ChatMessageTimelineList(
         computeLastAssistantReplyIndex(validMessages)
     }
 
+    // Only flips once when streaming bubble mounts/finishes (ZERO per-token recomposition),
+    // preventing a 0dp ghost shimmer item from distorting LazyColumn's item count or bottom gap.
+    val hasActiveStreamingBubble by remember(streamingMsgIdFlow) {
+        streamingMsgIdFlow.map { it != null }.distinctUntilChanged()
+    }.collectAsStateWithLifecycle(initialValue = false)
+
     LazyColumn(
         state = listState,
         contentPadding = PaddingValues(
-            top = (topInsetPadding + 8.dp).coerceAtLeast(88.dp),
-            bottom = (bottomInsetPadding + 14.dp).coerceAtLeast(144.dp)
+            top = (topInsetPadding + 16.dp).coerceAtLeast(96.dp),
+            bottom = (bottomInsetPadding + 20.dp).coerceAtLeast(148.dp)
         ),
         modifier = modifier
             .fillMaxWidth()
@@ -2103,19 +2115,19 @@ internal fun ChatMessageTimelineList(
                 drawContent()
                 val h = size.height
                 if (h > 10f) {
-                    val topClearEnd = ((topInsetPadding - 22.dp).toPx().coerceAtLeast(0f) / h).coerceIn(0f, 0.25f)
-                    val topFadeMid1 = ((topInsetPadding - 4.dp).toPx().coerceAtLeast(0f) / h).coerceIn(topClearEnd + 0.005f, 0.30f)
-                    val topFadeMid2 = ((topInsetPadding + 14.dp).toPx().coerceAtLeast(0f) / h).coerceIn(topFadeMid1 + 0.005f, 0.35f)
-                    val topFadeEnd = ((topInsetPadding + 36.dp).toPx().coerceAtLeast(0f) / h).coerceIn(topFadeMid2 + 0.005f, 0.42f)
-                    val botFadeStart = ((h - (bottomInsetPadding + 22.dp).toPx()) / h).coerceIn(0.55f, 0.94f)
+                    val topClearEnd = ((topInsetPadding - 20.dp).toPx().coerceAtLeast(0f) / h).coerceIn(0f, 0.22f)
+                    val topFadeMid1 = ((topInsetPadding - 6.dp).toPx().coerceAtLeast(0f) / h).coerceIn(topClearEnd + 0.005f, 0.27f)
+                    val topFadeMid2 = ((topInsetPadding + 6.dp).toPx().coerceAtLeast(0f) / h).coerceIn(topFadeMid1 + 0.005f, 0.32f)
+                    val topFadeEnd = ((topInsetPadding + 16.dp).toPx().coerceAtLeast(0f) / h).coerceIn(topFadeMid2 + 0.005f, 0.38f)
+                    val botFadeStart = ((h - (bottomInsetPadding + 10.dp).toPx()) / h).coerceIn(0.58f, 0.95f)
                     val botFadeEnd = ((h - (bottomInsetPadding - 10.dp).toPx()) / h).coerceIn(botFadeStart + 0.005f, 0.99f)
 
                     drawRect(
                         brush = Brush.verticalGradient(
                             0.0f to Color.Transparent,
                             topClearEnd to Color.Transparent,
-                            topFadeMid1 to Color.Black.copy(alpha = 0.28f),
-                            topFadeMid2 to Color.Black.copy(alpha = 0.68f),
+                            topFadeMid1 to Color.Black.copy(alpha = 0.30f),
+                            topFadeMid2 to Color.Black.copy(alpha = 0.72f),
                             topFadeEnd to Color.Black,
                             botFadeStart to Color.Black,
                             botFadeEnd to Color.Black.copy(alpha = 0.18f),
@@ -2141,8 +2153,8 @@ internal fun ChatMessageTimelineList(
         }
 
         itemsIndexed(validMessages, key = { _, msg -> msg.id }) { index, msg ->
-            // Stable boolean (only flips once when message ages past the 5 most recent) so older bubbles skip recomposition
-            val isOldMessage = (validMessages.size - index) > 5
+            // Stable boolean (only flips once when message ages past the 8 most recent) so recent bubbles stay comfortably readable
+            val isOldMessage = (validMessages.size - index) > 8
             val timeFormatted = remember(msg.timestamp) { formatBubbleClockTime(msg.timestamp) }
 
             // Phase 6: Never swap bubbles inline for editing — ChatEditMessageModal overlays
@@ -2237,7 +2249,7 @@ internal fun ChatMessageTimelineList(
             }
         }
 
-        if (isSending) {
+        if (isSending && !hasActiveStreamingBubble) {
             item(key = "aetheria_shimmer_indicator") {
                 IsolatedWaitingShimmerItem(
                     isSending = isSending,

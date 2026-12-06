@@ -23,6 +23,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
@@ -72,24 +73,67 @@ class EmochiViewModel @JvmOverloads constructor(
     val repository: EmochiRepository = com.example.EmochiApplication.getSharedRepository(application)
 ) : AndroidViewModel(application) {
 
+    private val generationManager: com.example.data.managers.BackgroundChatGenerationManager =
+        com.example.EmochiApplication.getSharedGenerationManager(application)
+
+    val generatingBotIds: StateFlow<Set<String>> = generationManager.activeGeneratingBotIds
+
+    fun setAppInForeground(inForeground: Boolean) {
+        generationManager.setAppInForeground(inForeground)
+    }
+
     private val _uiState = MutableStateFlow<UiState>(UiState.Menu)
     val uiState: StateFlow<UiState> = _uiState.asStateFlow()
 
     init {
-        // 1. Initialize Feature Flags & background routine notifications
+        // 1. Initialize Feature Flags, DraftStore & background routine notifications
         AppFeatureFlags.init(application)
+        com.example.util.ChatDraftStore.init(application)
         if (AppFeatureFlags.isRoutineNotifEnabled) {
             RoutineNotificationWorker.schedule(application)
         }
-        // 2. Single ordered bootstrap coroutine (settings, starter bots, empty-message cleanup)
+        // 2. Single ordered bootstrap coroutine (settings, starter bots, orphaned empty-message cleanup)
         viewModelScope.launch {
             try {
-                repository.deleteEmptyMessages()
+                if (!generationManager.hasAnyActiveGeneration()) {
+                    repository.deleteEmptyMessages()
+                }
             } catch (_: Exception) {}
             try {
                 repository.getOrCreateSettings()
                 repository.initStarterBotsIfEmpty()
             } catch (_: Exception) {}
+        }
+        // 3. Bridge process-scoped background generation events into active UI state
+        viewModelScope.launch {
+            generationManager.milestoneEvents.collect { milestone ->
+                _milestoneEvent.tryEmit(milestone)
+            }
+        }
+        viewModelScope.launch {
+            generationManager.memoryCommitEvents.collect { ev ->
+                if (_activeBotId.value == ev.botId) {
+                    emitMemoryCommitNotice(ev.summary, ev.defaultPov)
+                    loadArchivedMemories(ev.botId)
+                }
+            }
+        }
+        viewModelScope.launch {
+            generationManager.autoSpeakEvents.collect { ev ->
+                if (_activeBotId.value == ev.botId) {
+                    maybeAutoSpeakReply(ev.messageId, ev.text)
+                }
+            }
+        }
+        viewModelScope.launch {
+            generationManager.botDataRefreshEvents.collect { botId ->
+                if (_activeBotId.value == botId) {
+                    loadArchivedMemories(botId)
+                    loadEntityRelations(botId)
+                    loadHiddenRagCount(botId)
+                    loadEmotionalDefenseState(botId)
+                }
+            }
         }
     }
 
@@ -142,17 +186,12 @@ class EmochiViewModel @JvmOverloads constructor(
     private val _branchMessageCounts = MutableStateFlow<Map<String, Int>>(emptyMap())
     val branchMessageCounts: StateFlow<Map<String, Int>> = _branchMessageCounts.asStateFlow()
 
-    // ── Scene Image Generation Status ──
-    private val _generatingSceneImageIds = MutableStateFlow<Set<String>>(emptySet())
-    val generatingSceneImageIds: StateFlow<Set<String>> = _generatingSceneImageIds.asStateFlow()
+    // ── Scene Image Generation Status (process-scoped so images survive app exit) ──
+    val generatingSceneImageIds: StateFlow<Set<String>> = generationManager.generatingSceneImageIds
 
     // ── Multi-Bot Scene Guests ──
     private val _activeGuestBots = MutableStateFlow<List<BotEntity>>(emptyList())
     val activeGuestBots: StateFlow<List<BotEntity>> = _activeGuestBots.asStateFlow()
-
-    // ── Live Token & Context Counter ──
-    private val _tokenContextMetrics = MutableStateFlow(TokenContextMetrics())
-    val tokenContextMetrics: StateFlow<TokenContextMetrics> = _tokenContextMetrics.asStateFlow()
 
     fun clearUtilityModelSelectionMessage() {
         _utilityModelSelectionMessage.value = null
@@ -484,23 +523,43 @@ class EmochiViewModel @JvmOverloads constructor(
         }
     }
 
-    private val _isSending = MutableStateFlow(false)
-    val isSending: StateFlow<Boolean> = _isSending.asStateFlow()
+    private val _localBusy = MutableStateFlow(false)
+    private val _globalErrorMessage = MutableStateFlow<String?>(null)
 
-    private val _errorMessage = MutableStateFlow<String?>(null)
-    val errorMessage: StateFlow<String?> = _errorMessage.asStateFlow()
+    val isSending: StateFlow<Boolean> = combine(_activeBotId, generationManager.botStates, _localBusy) { botId, states, busy ->
+        busy || (botId != null && states[botId]?.isSending == true)
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, false)
 
-    // Sistem #23: Gerçek Zamanlı SSE Streaming durumu (33 ms ~30 Hz frame-safe coalescing, tek balon izolasyonu)
-    private val _streamingMsgId = MutableStateFlow<String?>(null)
-    val streamingMsgId: StateFlow<String?> = _streamingMsgId.asStateFlow()
+    val errorMessage: StateFlow<String?> = combine(_activeBotId, generationManager.botStates, _globalErrorMessage) { botId, states, globalErr ->
+        (if (botId != null) states[botId]?.errorMessage else null) ?: globalErr
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
-    private val _streamingText = MutableStateFlow<String?>(null)
-    val streamingText: StateFlow<String?> = _streamingText.asStateFlow()
+    // Sistem #23: Per-bot Gerçek Zamanlı SSE Streaming durumu (arka planda kesintisiz devam eder)
+    val streamingMsgId: StateFlow<String?> = combine(_activeBotId, generationManager.botStates) { botId, states ->
+        if (botId != null) states[botId]?.streamingMsgId else null
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
-    private val _isStreamingThinking = MutableStateFlow(false)
-    val isStreamingThinking: StateFlow<Boolean> = _isStreamingThinking.asStateFlow()
+    val streamingText: StateFlow<String?> = combine(_activeBotId, generationManager.botStates) { botId, states ->
+        if (botId != null) states[botId]?.streamingText else null
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
-    private var activeGenerationJob: kotlinx.coroutines.Job? = null
+    val isStreamingThinking: StateFlow<Boolean> = combine(_activeBotId, generationManager.botStates) { botId, states ->
+        if (botId != null) states[botId]?.isStreamingThinking == true else false
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, false)
+
+    // ── Live Token & Context Counter (per-bot isolated) ──
+    val tokenContextMetrics: StateFlow<TokenContextMetrics> = combine(_activeBotId, generationManager.tokenContextMetricsByBotId) { botId, map ->
+        (if (botId != null) map[botId] else null) ?: TokenContextMetrics()
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, TokenContextMetrics())
+
+    private fun setScopedError(message: String?) {
+        val activeId = _activeBotId.value
+        if (activeId != null) {
+            generationManager.setBotError(activeId, message)
+        } else {
+            _globalErrorMessage.value = message
+        }
+    }
 
     // Sistem #20 (Bilgi Grafiği) & Sistem #22 (Hassas Tetikleyiciler & Açık Olgunlaşmalar) UI StateFlows
     private val _entityRelations = MutableStateFlow<List<com.example.data.local.EntityRelationEntity>>(emptyList())
@@ -566,257 +625,13 @@ class EmochiViewModel @JvmOverloads constructor(
         }
     }
 
-    private fun clearStreamingUiState() {
-        _streamingMsgId.value = null
-        _streamingText.value = null
-        _isStreamingThinking.value = false
-    }
-
     /**
-     * Aktif SSE yanıt üretimini anında durdurur; OkHttp çağrısını iptal eder
-     * (CancellationException üzerinden ProviderHealthTracker'a 0 ceza yazar).
+     * Sadece şu an açık olan botun aktif SSE yanıt üretimini durdurur;
+     * arka planda çalışan diğer botların üretimini kesinlikle kesmez.
      */
     fun stopGeneration() {
-        activeGenerationJob?.cancel()
-        activeGenerationJob = null
-        clearStreamingUiState()
-    }
-
-    /**
-     * Sistem #23: Gerçek SSE Streaming orkestratörü.
-     * - Sunucudan gelen yüksek frekanslı mikro tokenları en fazla ~33 ms (30 Hz) aralıklarla
-     *   tek aktif balonun StateFlow'una yayınlar (recomposition fırtınası önlenir).
-     * - İlk görünür token veya `<think>` geldiğinde geçici balonu tek kez kaydeder; akış bitince
-     *   temiz metinle günceller ve otomatik TTS'i başlatır.
-     */
-    private suspend fun executeStreamingReplyAndPersist(
-        bot: BotEntity,
-        messagesForPrompt: List<MessageEntity>,
-        literaryFramingMode: Boolean = false,
-        timestampHint: Long = System.currentTimeMillis(),
-        beforeFinalPersist: (suspend () -> Unit)? = null,
-        reuseMessageId: String? = null,
-        saveAsNewVersion: Boolean = false,
-        storageBotId: String = bot.id,
-        speakerBotId: String = "",
-        speakerName: String = "",
-        extraSystemDirective: String = "",
-        skipDynamicDifficultyUpdate: Boolean = false,
-        preserveExistingTimestamp: Long? = null
-    ): Pair<MessageEntity, com.example.data.repository.AiReplyResult> {
-        val isReuse = !reuseMessageId.isNullOrBlank()
-        val liveMsgId = reuseMessageId?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString()
-        val msgTimestamp = preserveExistingTimestamp ?: timestampHint.coerceAtLeast(System.currentTimeMillis())
-        var placeholderInserted = isReuse
-        var latestVisibleText = ""
-        var latestThinking = false
-        var lastPublishMs = 0L
-        var pendingFlushJob: kotlinx.coroutines.Job? = null
-        val coalesceLock = Any()
-
-        if (isReuse) {
-            _streamingMsgId.value = liveMsgId
-            _streamingText.value = ""
-        }
-
-        suspend fun ensurePlaceholderBubble() {
-            if (!placeholderInserted) {
-                placeholderInserted = true
-                _streamingMsgId.value = liveMsgId
-                _streamingText.value = ""
-                repository.saveMessage(
-                    MessageEntity(
-                        id = liveMsgId,
-                        botId = storageBotId,
-                        role = "assistant",
-                        text = "",
-                        timestamp = msgTimestamp,
-                        status = "streaming",
-                        speakerBotId = speakerBotId,
-                        speakerName = speakerName
-                    )
-                )
-            }
-        }
-
-        fun publishNow(text: String, thinking: Boolean) {
-            lastPublishMs = System.currentTimeMillis()
-            _streamingText.value = text
-            _isStreamingThinking.value = thinking
-        }
-
-        try {
-            val pairedUserMsgId = messagesForPrompt.lastOrNull { it.role == "user" }?.id.orEmpty()
-            if (!isReuse && storageBotId == bot.id) {
-                repository.captureTurnPreSnapshot(
-                    botId = bot.id,
-                    messageId = liveMsgId,
-                    userMessageId = pairedUserMsgId
-                )
-            }
-
-            val replyResult = repository.generateAiReplyStream(
-                bot = bot,
-                messages = messagesForPrompt,
-                literaryFramingMode = literaryFramingMode,
-                extraSystemDirective = extraSystemDirective,
-                skipDynamicDifficultyUpdate = skipDynamicDifficultyUpdate,
-                onFirstToken = {},
-                onResetVisibleStream = {
-                    synchronized(coalesceLock) {
-                        pendingFlushJob?.cancel()
-                        pendingFlushJob = null
-                        latestVisibleText = ""
-                        latestThinking = false
-                    }
-                    if (placeholderInserted) {
-                        publishNow("", false)
-                    }
-                },
-                onVisibleDelta = { visibleSnapshot, isThinking ->
-                    if (visibleSnapshot.isNotEmpty() || isThinking) {
-                        ensurePlaceholderBubble()
-                    }
-                    val shouldPublishImmediately: Boolean
-                    synchronized(coalesceLock) {
-                        latestVisibleText = visibleSnapshot
-                        latestThinking = isThinking
-                        val now = System.currentTimeMillis()
-                        shouldPublishImmediately = (now - lastPublishMs) >= 33L || lastPublishMs == 0L
-                        if (shouldPublishImmediately) {
-                            pendingFlushJob?.cancel()
-                            pendingFlushJob = null
-                        } else if (pendingFlushJob == null || pendingFlushJob?.isActive != true) {
-                            pendingFlushJob = viewModelScope.launch {
-                                kotlinx.coroutines.delay(33L)
-                                val (snapText, snapThink) = synchronized(coalesceLock) {
-                                    pendingFlushJob = null
-                                    Pair(latestVisibleText, latestThinking)
-                                }
-                                if (_streamingMsgId.value == liveMsgId) {
-                                    publishNow(snapText, snapThink)
-                                }
-                            }
-                        }
-                    }
-                    if (shouldPublishImmediately && _streamingMsgId.value == liveMsgId) {
-                        publishNow(visibleSnapshot, isThinking)
-                    }
-                }
-            )
-
-            synchronized(coalesceLock) {
-                pendingFlushJob?.cancel()
-                pendingFlushJob = null
-            }
-
-            val replyText = replyResult.replyText
-            if (replyText.isBlank()) {
-                if (placeholderInserted && !isReuse) {
-                    try { repository.deleteMessage(liveMsgId) } catch (_: Exception) {}
-                }
-                clearStreamingUiState()
-                throw IllegalStateException("Model boş yanıt döndürdü.")
-            }
-
-            if (replyResult.systemPromptSnapshot.isNotBlank()) {
-                _lastSystemPrompt.value = replyResult.systemPromptSnapshot
-            }
-
-            _tokenContextMetrics.value = TokenContextMetrics(
-                systemTokens = replyResult.estimatedSystemTokens,
-                memoryTokens = replyResult.estimatedMemoryTokens,
-                messagesTokens = replyResult.estimatedMessagesTokens,
-                contextWindowTokens = replyResult.modelContextWindowTokens.coerceAtLeast(4_096),
-                lastPromptTokens = replyResult.turnPromptTokens,
-                lastCandidateTokens = replyResult.turnCandidateTokens,
-                ragRouteMode = replyResult.ragRouteMode
-            )
-
-            beforeFinalPersist?.invoke()
-
-            val sanitizedReply = com.example.util.ResponseSanitizer.sanitizeForDisplay(replyText).ifBlank { replyText }
-            val finalAiMsg = if (isReuse && saveAsNewVersion) {
-                repository.appendAndActivateMessageVersion(
-                    botId = storageBotId,
-                    messageId = liveMsgId,
-                    newText = sanitizedReply,
-                    newProvider = replyResult.usedProvider
-                ) ?: MessageEntity(
-                    id = liveMsgId,
-                    botId = storageBotId,
-                    role = "assistant",
-                    text = sanitizedReply,
-                    timestamp = msgTimestamp,
-                    status = "success",
-                    provider = replyResult.usedProvider,
-                    speakerBotId = speakerBotId,
-                    speakerName = speakerName
-                ).also { repository.saveMessage(it) }
-            } else {
-                MessageEntity(
-                    id = liveMsgId,
-                    botId = storageBotId,
-                    role = "assistant",
-                    text = sanitizedReply,
-                    timestamp = preserveExistingTimestamp ?: msgTimestamp.coerceAtLeast(System.currentTimeMillis()),
-                    status = "success",
-                    provider = replyResult.usedProvider,
-                    speakerBotId = speakerBotId,
-                    speakerName = speakerName
-                ).also { repository.saveMessage(it) }
-            }
-            if (storageBotId == bot.id) {
-                repository.finalizeTurnRollbackSnapshot(botId = bot.id, messageId = finalAiMsg.id)
-            }
-            clearStreamingUiState()
-            maybeAutoSpeakReply(finalAiMsg.id, sanitizedReply)
-            loadEmotionalDefenseState(bot.id)
-            loadHiddenRagCount(bot.id)
-            return Pair(finalAiMsg, replyResult)
-        } catch (ce: kotlinx.coroutines.CancellationException) {
-            synchronized(coalesceLock) {
-                pendingFlushJob?.cancel()
-                pendingFlushJob = null
-            }
-            val partial = com.example.util.ResponseSanitizer.sanitizeForDisplay(latestVisibleText).trim()
-            if (placeholderInserted && !isReuse) {
-                if (partial.length >= 8) {
-                    kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
-                        try {
-                            repository.saveMessage(
-                                MessageEntity(
-                                    id = liveMsgId,
-                                    botId = storageBotId,
-                                    role = "assistant",
-                                    text = partial,
-                                    timestamp = msgTimestamp,
-                                    status = "success",
-                                    speakerBotId = speakerBotId,
-                                    speakerName = speakerName
-                                )
-                            )
-                        } catch (_: Exception) {}
-                    }
-                } else {
-                    kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
-                        try { repository.deleteMessage(liveMsgId) } catch (_: Exception) {}
-                    }
-                }
-            }
-            clearStreamingUiState()
-            throw ce
-        } catch (e: Exception) {
-            synchronized(coalesceLock) {
-                pendingFlushJob?.cancel()
-                pendingFlushJob = null
-            }
-            if (placeholderInserted && !isReuse) {
-                try { repository.deleteMessage(liveMsgId) } catch (_: Exception) {}
-            }
-            clearStreamingUiState()
-            throw e
-        }
+        val botId = _activeBotId.value ?: return
+        generationManager.stopGeneration(botId)
     }
 
     private fun refreshBranchFamily(botId: String) {
@@ -844,20 +659,20 @@ class EmochiViewModel @JvmOverloads constructor(
 
     private fun setActiveBotId(botId: String?) {
         if (_activeBotId.value != botId) {
-            stopGeneration()
+            // Do NOT stop background generation on navigation/bot switch — let active replies finish cleanly!
             searchJob?.cancel()
             searchJob = null
             _olderVersionPreviews.value = emptyMap()
-            _tokenContextMetrics.value = TokenContextMetrics()
             _pendingCastMember.value = null
             pendingCastBannerShownAtMessageCount = -1
             _searchQuery.value = null
             _searchResults.value = emptyList()
             _starredMessages.value = emptyList()
-            _lastSystemPrompt.value = null
+            _memoryCommitNotice.value = null
         }
         _activeBotId.value = botId
         EmochiRepository.activeBotId = botId
+        generationManager.setCurrentlyViewedBotId(botId)
         if (botId != null) {
             loadEntityRelations(botId)
             loadEmotionalDefenseState(botId)
@@ -956,15 +771,15 @@ class EmochiViewModel @JvmOverloads constructor(
 
     override fun onCleared() {
         super.onCleared()
-        stopGeneration()
+        // Never kill BackgroundChatGenerationManager on Activity/ViewModel recreation or exit!
         EmochiRepository.activeBotId = null
+        generationManager.setCurrentlyViewedBotId(null)
         ttsManager.shutdown()
     }
 
     fun openMenu() {
         stopSpeaking()
-        stopGeneration()
-        _errorMessage.value = null
+        _globalErrorMessage.value = null
         _memoryCommitNotice.value = null
         setActiveBotId(null)
         _immediateBotCache.value = null
@@ -974,21 +789,20 @@ class EmochiViewModel @JvmOverloads constructor(
 
     fun startWizard() {
         stopSpeaking()
-        stopGeneration()
-        _errorMessage.value = null
+        _globalErrorMessage.value = null
+        setActiveBotId(null)
         _uiState.value = UiState.SetupWizard
     }
 
     fun openBot(botId: String) {
         stopSpeaking()
         if (_activeBotId.value != botId) {
-            stopGeneration()
             _archivedMemories.value = emptyList()
             _hiddenRagCount.value = 0
             _hiddenRagFragments.value = emptyList()
             _memoryCommitNotice.value = null
         }
-        _errorMessage.value = null
+        _globalErrorMessage.value = null
         val cachedBot = botList.value.firstOrNull { it.id == botId } ?: _immediateBotCache.value?.takeIf { it.id == botId }
         if (cachedBot != null) {
             _immediateBotCache.value = cachedBot
@@ -1041,7 +855,8 @@ class EmochiViewModel @JvmOverloads constructor(
     }
 
     fun clearError() {
-        _errorMessage.value = null
+        _globalErrorMessage.value = null
+        _activeBotId.value?.let { generationManager.clearError(it) }
     }
 
     // ── Wizard baseline analysis state (Single unified, cancellable flow) ─────
@@ -1141,7 +956,7 @@ class EmochiViewModel @JvmOverloads constructor(
 
         viewModelScope.launch {
             try {
-                _isSending.value = true
+                _localBusy.value = true
                 val cleanTriggers = triggers
                     .filter { it.triggerTopic.isNotBlank() }
                     .map { it.copy(botId = bot.id) }
@@ -1156,10 +971,10 @@ class EmochiViewModel @JvmOverloads constructor(
             } catch (e: Exception) {
                 val msg = "Bot oluşturulamadı: ${e.message ?: "Veritabanı hatası"}"
                 _wizardSubmitError.value = msg
-                _errorMessage.value = msg
+                _globalErrorMessage.value = msg
                 onFailure(msg)
             } finally {
-                _isSending.value = false
+                _localBusy.value = false
                 _isCreatingBot.value = false
                 wizardSubmitLock.set(false)
             }
@@ -1223,20 +1038,6 @@ class EmochiViewModel @JvmOverloads constructor(
         }
     }
 
-    private val sendMutex = kotlinx.coroutines.sync.Mutex()
-
-    // Son özetlemenin gerçekleştiği mesaj sayısını botId başına tutar
-    private val lastSummarizationMsgCountMap = java.util.concurrent.ConcurrentHashMap<String, Int>()
-
-    private fun shouldRunSummarization(botId: String, totalMsgCount: Int): Boolean {
-        val lastCount = lastSummarizationMsgCountMap[botId] ?: 0
-        val sinceLastSummarization = totalMsgCount - lastCount
-        // İlk 10 mesajda tetikleme — henüz anlatılacak pek bir şey yok
-        if (totalMsgCount < 10) return false
-        // Her 6 mesajda tetikle VEYA son özetlemeden bu yana 12+ mesaj geçmişse
-        return totalMsgCount % 6 == 0 || sinceLastSummarization >= 12
-    }
-
     data class MemoryCommitNotice(
         val id: Long = System.currentTimeMillis(),
         val title: String,
@@ -1259,11 +1060,8 @@ class EmochiViewModel @JvmOverloads constructor(
     private val _hiddenRagFragments = MutableStateFlow<List<com.example.data.local.MemoryFragmentEntity>>(emptyList())
     val hiddenRagFragments: StateFlow<List<com.example.data.local.MemoryFragmentEntity>> = _hiddenRagFragments.asStateFlow()
 
-    private val postTurnExtractionJobs = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.Job>()
-
     private fun cancelPostTurnExtraction(botId: String) {
-        repository.utilityAiCoordinator.invalidateBot(botId)
-        postTurnExtractionJobs.remove(botId)?.cancel()
+        generationManager.cancelPostTurnExtraction(botId)
     }
 
     fun loadHiddenRagCount(botId: String) {
@@ -1389,342 +1187,45 @@ class EmochiViewModel @JvmOverloads constructor(
         }
     }
 
-    private fun schedulePostTurnMemoryExtraction(
-        bot: BotEntity,
-        allMsgs: List<MessageEntity>,
-        userText: String,
-        aiReply: String,
-        sourceMessageId: String? = null
-    ) {
-        if (bot.id.startsWith("book_") || bot.mode == "book") return
-        val job = repository.enqueueCoalescedPostTurnMemoryWork(
-            bot = bot,
-            recentMessages = allMsgs,
-            latestUserMsg = userText,
-            latestAiReply = aiReply,
-            scope = viewModelScope,
-            sourceMessageId = sourceMessageId
-        ) { summary ->
-            try {
-                if (summary.hasAnyChange) {
-                    emitMemoryCommitNotice(summary, bot.aiName)
-                    if (_activeBotId.value == bot.id) {
-                        _archivedMemories.value = repository.getArchivedMemories(bot.id)
-                    }
-                }
-                if (_activeBotId.value == bot.id) {
-                    _hiddenRagCount.value = repository.getHiddenRagFragmentCount(bot.id)
-                    _hiddenRagFragments.value = repository.getHiddenRagFragments(bot.id)
-                }
-            } catch (ce: kotlinx.coroutines.CancellationException) {
-                throw ce
-            } catch (_: Exception) {
-                // Silent background extraction — never interrupts chat flow
-            }
-        }
-        if (job != null) {
-            postTurnExtractionJobs[bot.id] = job
-        }
-    }
-
-    private fun markSummarizationDone(botId: String, msgCount: Int) {
-        lastSummarizationMsgCountMap[botId] = msgCount
-    }
-
-    private suspend fun withSendLock(block: suspend () -> Unit) {
-        if (!sendMutex.tryLock()) {
-            // Another generation actively owns sendMutex & _isSending — never clobber its UI state
-            return
-        }
-        try {
-            block()
-        } finally {
-            sendMutex.unlock()
-            _isSending.value = false
-        }
+    private fun currentBotNameHint(botId: String): String {
+        val bot = activeBot.value?.takeIf { it.id == botId }
+            ?: _immediateBotCache.value?.takeIf { it.id == botId }
+            ?: botList.value.firstOrNull { it.id == botId }
+        return if (bot != null) {
+            if (bot.mode == "universe" && bot.universeName.isNotBlank()) bot.universeName
+            else bot.aiName.ifBlank { bot.universeName }
+        } else ""
     }
 
     fun sendMessage(text: String) {
         val botId = _activeBotId.value ?: return
         val sanitizedText = repository.sanitizeUserInput(text)
-        if (sanitizedText.isBlank() || _isSending.value || _isSwitchingVersion.value) return
-        _isSending.value = true
-
-        activeGenerationJob = viewModelScope.launch {
-            withSendLock {
-                val currentBot = activeBot.value ?: repository.getBot(botId) ?: return@withSendLock
-                try {
-                    _errorMessage.value = null
-                    repository.resetRegenerateCount(botId)
-
-                    val now = System.currentTimeMillis()
-                    val userMsg = MessageEntity(
-                        id = UUID.randomUUID().toString(),
-                        botId = botId,
-                        role = "user",
-                        text = sanitizedText,
-                        timestamp = now
-                    )
-                    repository.saveMessage(userMsg)
-
-                    val currentMsgs = repository.getMessageListForBot(botId)
-                    val previousAtmosphere = currentBot.worldAtmosphere
-                    val previousSceneTime = currentBot.sceneTime
-
-                    val activeGuests = if (AppFeatureFlags.isMultiBotSceneEnabled) {
-                        com.example.data.managers.MultiBotSceneCoordinator
-                            .parseGuestBotIds(currentBot.activeGuestBotIdsJson)
-                            .mapNotNull { gid -> repository.getBot(gid) }
-                    } else emptyList()
-
-                    val turnPlan = com.example.data.managers.MultiBotSceneCoordinator.planTurnSpeakers(
-                        hostBot = currentBot,
-                        guestBots = activeGuests,
-                        userMessageText = sanitizedText
-                    )
-                    val allParticipants = listOf(currentBot) + activeGuests
-
-                    var runningMsgs = currentMsgs
-                    var primaryAiMsg: MessageEntity? = null
-                    var primaryReplyResult: com.example.data.repository.AiReplyResult? = null
-
-                    turnPlan.speakers.forEachIndexed { speakerIdx, speakerBot ->
-                        val isGuestTurn = speakerBot.id != currentBot.id
-                        val others = allParticipants.filter { it.id != speakerBot.id }
-                        val isolationDirective = if (allParticipants.size > 1) {
-                            com.example.data.managers.MultiBotSceneCoordinator.buildMultiBotIsolationDirective(
-                                speakingBot = speakerBot,
-                                otherParticipants = others,
-                                isGuestTurn = isGuestTurn
-                            )
-                        } else ""
-
-                        val (aiMsg, replyResult) = executeStreamingReplyAndPersist(
-                            bot = speakerBot,
-                            messagesForPrompt = runningMsgs,
-                            timestampHint = now + 10L + (speakerIdx * 25L),
-                            storageBotId = botId,
-                            speakerBotId = if (isGuestTurn) speakerBot.id else "",
-                            speakerName = if (isGuestTurn) speakerBot.aiName.ifBlank { speakerBot.universeName } else "",
-                            extraSystemDirective = isolationDirective
-                        )
-                        runningMsgs = runningMsgs + aiMsg
-                        if (!isGuestTurn) {
-                            primaryAiMsg = aiMsg
-                            primaryReplyResult = replyResult
-                        }
-                    }
-
-                    val freshBot = repository.getBot(botId) ?: currentBot
-                    repository.saveBot(freshBot.copy(updatedAt = System.currentTimeMillis()))
-                    primaryReplyResult?.unlockedMilestone?.let { _milestoneEvent.tryEmit(it) }
-
-                    val finalMsgs = runningMsgs
-                    if (primaryReplyResult?.memoryCommitSummary?.hasAnyChange == true) {
-                        emitMemoryCommitNotice(primaryReplyResult!!.memoryCommitSummary, freshBot.aiName)
-                        loadArchivedMemories(botId)
-                    }
-                    val mainReplyMsg = primaryAiMsg ?: finalMsgs.lastOrNull { it.role == "assistant" }
-                    if (mainReplyMsg != null) {
-                        // Always pass freshBot (with this turn's updated storyDay, emotionState & worldAtmosphere!)
-                        schedulePostTurnMemoryExtraction(freshBot, finalMsgs, sanitizedText, mainReplyMsg.text, sourceMessageId = mainReplyMsg.id)
-                        maybeAutoGenerateSceneImage(
-                            bot = freshBot,
-                            messages = finalMsgs,
-                            previousAtmosphere = previousAtmosphere,
-                            previousSceneTime = previousSceneTime,
-                            targetMessage = mainReplyMsg
-                        )
-                    }
-                    if (shouldRunSummarization(botId, finalMsgs.size)) {
-                        repository.updateMemorySummaries(freshBot, finalMsgs)
-                        markSummarizationDone(botId, finalMsgs.size)
-                    }
-
-                    // Y5 — Dinamik Zorluk Kalibrasyonu (her 20 mesajda bir)
-                    if (DynamicDifficultyCalibrator.shouldRun(finalMsgs.size)) {
-                        val calib = DynamicDifficultyCalibrator.calibrate(freshBot, finalMsgs)
-                        DynamicDifficultyCalibrator.recordLastCalibrationReason(botId, calib.reason)
-                        if (kotlin.math.abs(calib.delta) > 0.001f) {
-                            val updatedBot = repository.getBot(botId)
-                            if (updatedBot != null) {
-                                repository.saveBot(updatedBot.copy(
-                                    baseAffectionDifficulty = calib.newDifficulty.toDouble()
-                                ))
-                                android.util.Log.i("DynDiff",
-                                    "[Y5] bot=${freshBot.aiName} " +
-                                    "old=${calib.oldDifficulty} new=${calib.newDifficulty} " +
-                                    "reason=${calib.reason}")
-                            }
-                        }
-                    }
-                } catch (_: kotlinx.coroutines.CancellationException) {
-                    // Kullanıcı akışı durdurdu — hata bannerı gösterme
-                } catch (e: Exception) {
-                    val friendlyMsg = extractUserFriendlyErrorMessage(e)
-                    _errorMessage.value = friendlyMsg
-                }
-            }
-        }
+        if (sanitizedText.isBlank() || generationManager.isBotSending(botId) || _isSwitchingVersion.value) return
+        com.example.util.ChatDraftStore.clearDraft(getApplication(), botId, flushSync = true)
+        generationManager.sendMessage(
+            botId = botId,
+            text = sanitizedText,
+            botNameHint = currentBotNameHint(botId)
+        )
     }
 
     fun retryMessage(msgId: String) {
         val botId = _activeBotId.value ?: return
-        if (_isSending.value || _isSwitchingVersion.value) return
-        _isSending.value = true
-
-        activeGenerationJob = viewModelScope.launch {
-            withSendLock {
-                try {
-                    _errorMessage.value = null
-                    cancelPostTurnExtraction(botId)
-                    repository.deleteMessage(msgId)
-                    loadArchivedMemories(botId)
-                    loadEntityRelations(botId)
-                    loadHiddenRagCount(botId)
-
-                    val currentBot = repository.getBot(botId) ?: activeBot.value ?: return@withSendLock
-                    val currentMsgs = repository.getMessageListForBot(botId)
-                    val now = System.currentTimeMillis()
-                    val (aiMsg, replyResult) = executeStreamingReplyAndPersist(
-                        bot = currentBot,
-                        messagesForPrompt = currentMsgs,
-                        timestampHint = now
-                    )
-                    val replyText = aiMsg.text
-
-                    val freshBot = repository.getBot(botId) ?: currentBot
-                    repository.saveBot(freshBot.copy(updatedAt = System.currentTimeMillis()))
-                    replyResult.unlockedMilestone?.let { _milestoneEvent.tryEmit(it) }
-
-                    val finalMsgs = currentMsgs + aiMsg
-                    if (replyResult.memoryCommitSummary.hasAnyChange) {
-                        emitMemoryCommitNotice(replyResult.memoryCommitSummary, freshBot.aiName)
-                        loadArchivedMemories(botId)
-                    }
-                    val lastUserText = currentMsgs.lastOrNull { it.role == "user" }?.text.orEmpty()
-                    if (lastUserText.isNotBlank()) {
-                        schedulePostTurnMemoryExtraction(freshBot, finalMsgs, lastUserText, replyText, sourceMessageId = aiMsg.id)
-                    }
-                    if (shouldRunSummarization(botId, finalMsgs.size)) {
-                        repository.updateMemorySummaries(freshBot, finalMsgs)
-                        markSummarizationDone(botId, finalMsgs.size)
-                    }
-                } catch (_: kotlinx.coroutines.CancellationException) {
-                    // Kullanıcı durdurdu
-                } catch (e: Exception) {
-                    val friendlyMsg = extractUserFriendlyErrorMessage(e)
-                    _errorMessage.value = friendlyMsg
-                }
-            }
-        }
+        if (generationManager.isBotSending(botId) || _isSwitchingVersion.value) return
+        generationManager.retryMessage(
+            botId = botId,
+            msgId = msgId,
+            botNameHint = currentBotNameHint(botId)
+        )
     }
 
     fun regenerateLastResponse() {
         val botId = _activeBotId.value ?: return
-        if (_isSending.value || _isSwitchingVersion.value) return
-        _isSending.value = true
-
-        activeGenerationJob = viewModelScope.launch {
-            withSendLock {
-                var rolledBackTargetMsgId: String? = null
-                var previousActiveVersionIndex = 0
-                try {
-                    _errorMessage.value = null
-                    cancelPostTurnExtraction(botId)
-
-                    val msgs = repository.getMessageListForBot(botId)
-                    if (msgs.isEmpty()) return@withSendLock
-
-                    val lastIsUser = msgs.lastOrNull()?.role == "user"
-                    val (remainingMsgs, targetMsg) = if (lastIsUser) {
-                        Pair(msgs, null)
-                    } else {
-                        val lastAssistantIndex = msgs.indexOfLast { it.role == "assistant" }
-                        if (lastAssistantIndex == -1) Pair(msgs, null)
-                        else Pair(msgs.subList(0, lastAssistantIndex), msgs[lastAssistantIndex])
-                    }
-
-                    // Non-swipe Version Switching: NEVER delete targetMsg!
-                    // Archive original reply as version 0 if missing, then roll back pre-turn state
-                    // while preserving TurnRollbackSnapshotEntity for repeatable version switches.
-                    if (targetMsg != null) {
-                        previousActiveVersionIndex = targetMsg.activeVersionIndex.coerceAtLeast(0)
-                        repository.ensureInitialMessageVersion(botId, targetMsg)
-                        repository.rollbackMessageTurnData(
-                            botId = botId,
-                            targetMessageId = targetMsg.id,
-                            deleteTargetMessage = false,
-                            preservePreTurnSnapshot = true
-                        )
-                        rolledBackTargetMsgId = targetMsg.id
-                        loadArchivedMemories(botId)
-                        loadEntityRelations(botId)
-                        loadHiddenRagCount(botId)
-                    }
-
-                    val botToUse = repository.getBot(botId) ?: activeBot.value ?: return@withSendLock
-                    repository.incrementRegenerateCount(botId)
-                    val (aiMsg, replyResult) = executeStreamingReplyAndPersist(
-                        bot = botToUse,
-                        messagesForPrompt = remainingMsgs,
-                        timestampHint = targetMsg?.timestamp ?: System.currentTimeMillis(),
-                        reuseMessageId = targetMsg?.id,
-                        saveAsNewVersion = targetMsg != null,
-                        skipDynamicDifficultyUpdate = true,
-                        preserveExistingTimestamp = targetMsg?.timestamp
-                    )
-                    rolledBackTargetMsgId = null
-                    replyResult.unlockedMilestone?.let { _milestoneEvent.tryEmit(it) }
-                    val freshBot = repository.getBot(botId) ?: botToUse
-                    val finalMsgs = remainingMsgs + aiMsg
-                    if (replyResult.memoryCommitSummary.hasAnyChange) {
-                        emitMemoryCommitNotice(replyResult.memoryCommitSummary, freshBot.aiName)
-                        loadArchivedMemories(botId)
-                    }
-                    val lastUserText = remainingMsgs.lastOrNull { it.role == "user" }?.text.orEmpty()
-                    if (lastUserText.isNotBlank()) {
-                        schedulePostTurnMemoryExtraction(freshBot, finalMsgs, lastUserText, aiMsg.text, sourceMessageId = aiMsg.id)
-                    }
-                } catch (_: kotlinx.coroutines.CancellationException) {
-                    // Kullanıcı durdurdu: önceki aktif sürümü (genellikle 0) ve durum snapshot'ını geri yükle
-                    val restoreId = rolledBackTargetMsgId
-                    if (restoreId != null) {
-                        kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
-                            try {
-                                repository.switchLatestAssistantVersionAtomic(
-                                    botId = botId,
-                                    messageId = restoreId,
-                                    targetVersionIndex = previousActiveVersionIndex
-                                )
-                                loadArchivedMemories(botId)
-                                loadEntityRelations(botId)
-                                loadHiddenRagCount(botId)
-                                loadEmotionalDefenseState(botId)
-                            } catch (_: Exception) {}
-                        }
-                    }
-                } catch (e: Exception) {
-                    val restoreId = rolledBackTargetMsgId
-                    if (restoreId != null) {
-                        kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
-                            try {
-                                repository.switchLatestAssistantVersionAtomic(
-                                    botId = botId,
-                                    messageId = restoreId,
-                                    targetVersionIndex = previousActiveVersionIndex
-                                )
-                                loadArchivedMemories(botId)
-                                loadEntityRelations(botId)
-                                loadHiddenRagCount(botId)
-                                loadEmotionalDefenseState(botId)
-                            } catch (_: Exception) {}
-                        }
-                    }
-                    _errorMessage.value = extractUserFriendlyErrorMessage(e)
-                }
-            }
-        }
+        if (generationManager.isBotSending(botId) || _isSwitchingVersion.value) return
+        generationManager.regenerateLastResponse(
+            botId = botId,
+            botNameHint = currentBotNameHint(botId)
+        )
     }
 
     /**
@@ -1739,7 +1240,7 @@ class EmochiViewModel @JvmOverloads constructor(
      */
     fun switchMessageVersion(msgId: String, targetIndex: Int) {
         val botId = _activeBotId.value ?: return
-        if (_isSending.value || _isSwitchingVersion.value || _streamingMsgId.value != null) return
+        if (generationManager.isBotSending(botId) || _isSwitchingVersion.value || generationManager.getStreamingMessageId(botId) != null) return
 
         viewModelScope.launch {
             val msgs = repository.getMessageListForBot(botId)
@@ -1769,7 +1270,7 @@ class EmochiViewModel @JvmOverloads constructor(
                 } catch (ce: kotlinx.coroutines.CancellationException) {
                     throw ce
                 } catch (e: Exception) {
-                    _errorMessage.value = e.message ?: "Yanıt sürümü değiştirilemedi."
+                    setScopedError(e.message ?: "Yanıt sürümü değiştirilemedi.")
                 } finally {
                     versionSwitchMutex.unlock()
                     _isSwitchingVersion.value = false
@@ -1817,7 +1318,7 @@ class EmochiViewModel @JvmOverloads constructor(
         onBranchCreated: ((BotEntity) -> Unit)? = null
     ) {
         val botId = _activeBotId.value ?: return
-        if (_isSending.value || _isSwitchingVersion.value) return
+        if (generationManager.isBotSending(botId) || _isSwitchingVersion.value) return
         viewModelScope.launch {
             try {
                 cancelPostTurnExtraction(botId)
@@ -1833,7 +1334,7 @@ class EmochiViewModel @JvmOverloads constructor(
                     onBranchCreated?.invoke(forked)
                 }
             } catch (e: Exception) {
-                _errorMessage.value = e.message ?: "Yeni sohbet dalı oluşturulamadı."
+                setScopedError(e.message ?: "Yeni sohbet dalı oluşturulamadı.")
             }
         }
     }
@@ -1849,6 +1350,8 @@ class EmochiViewModel @JvmOverloads constructor(
 
     fun deleteBranch(branchBotId: String) {
         viewModelScope.launch {
+            generationManager.onBotResetOrDeleted(branchBotId)
+            com.example.util.ChatDraftStore.clearDraft(getApplication(), branchBotId, flushSync = true)
             val activeId = _activeBotId.value
             val familyBefore = _branchFamily.value
             val fallbackBotId = familyBefore.firstOrNull { it.id != branchBotId }?.id
@@ -1873,71 +1376,7 @@ class EmochiViewModel @JvmOverloads constructor(
 
     fun generateSceneImageForMessage(messageId: String, redraw: Boolean = false) {
         val botId = _activeBotId.value ?: return
-        if (!AppFeatureFlags.isSceneImageEnabled) return
-        if (messageId in _generatingSceneImageIds.value) return
-
-        viewModelScope.launch {
-            _generatingSceneImageIds.value = _generatingSceneImageIds.value + messageId
-            try {
-                val bot = repository.getBot(botId) ?: return@launch
-                val msg = repository.getMessageListForBot(botId).firstOrNull { it.id == messageId } ?: return@launch
-                val settings = repository.getOrCreateSettings()
-                val nonce = if (redraw) (System.currentTimeMillis() % 10_000L).toInt() else 0
-                val result = com.example.util.SceneImageGenerator.generateAndCacheSceneImage(
-                    context = getApplication(),
-                    bot = bot,
-                    messageId = messageId,
-                    messageText = msg.text,
-                    retryNonce = nonce,
-                    utilityPromptCaller = { sysP, usrP ->
-                        repository.callUtilityLlm(
-                            settings = settings,
-                            systemPrompt = sysP,
-                            userMessage = usrP,
-                            botId = botId,
-                            maxTokens = 90,
-                            timeoutMs = 3500L
-                        )
-                    }
-                )
-                if (result.success) {
-                    repository.updateMessageSceneImage(
-                        messageId = messageId,
-                        sceneImagePath = result.filePath,
-                        sceneImagePrompt = result.promptUsed
-                    )
-                } else if (result.errorMessage.isNotBlank()) {
-                    _errorMessage.value = result.errorMessage
-                }
-            } catch (_: kotlinx.coroutines.CancellationException) {
-                // ignore
-            } catch (e: Exception) {
-                _errorMessage.value = e.message ?: "Sahne görseli üretilemedi."
-            } finally {
-                _generatingSceneImageIds.value = _generatingSceneImageIds.value - messageId
-            }
-        }
-    }
-
-    private fun maybeAutoGenerateSceneImage(
-        bot: BotEntity,
-        messages: List<MessageEntity>,
-        previousAtmosphere: String,
-        previousSceneTime: String,
-        targetMessage: MessageEntity
-    ) {
-        if (!AppFeatureFlags.isSceneImageEnabled) return
-        val shouldTrigger = com.example.util.SceneImageGenerator.shouldAutoTriggerSceneImage(
-            messages = messages,
-            previousAtmosphere = previousAtmosphere,
-            currentAtmosphere = bot.worldAtmosphere,
-            previousSceneTime = previousSceneTime,
-            currentSceneTime = bot.sceneTime,
-            latestAssistantText = targetMessage.text
-        )
-        if (shouldTrigger) {
-            generateSceneImageForMessage(targetMessage.id, redraw = false)
-        }
+        generationManager.generateSceneImageForMessage(botId = botId, messageId = messageId, redraw = redraw)
     }
 
     fun removeSceneImageForMessage(messageId: String) {
@@ -1995,59 +1434,8 @@ class EmochiViewModel @JvmOverloads constructor(
 
     fun triggerCrossTalkTurn() {
         val botId = _activeBotId.value ?: return
-        if (_isSending.value || _isSwitchingVersion.value || !AppFeatureFlags.isMultiBotSceneEnabled) return
-        _isSending.value = true
-
-        activeGenerationJob = viewModelScope.launch {
-            withSendLock {
-                try {
-                    _errorMessage.value = null
-                    val hostBot = repository.getBot(botId) ?: return@withSendLock
-                    val guests = com.example.data.managers.MultiBotSceneCoordinator
-                        .parseGuestBotIds(hostBot.activeGuestBotIdsJson)
-                        .mapNotNull { gid -> repository.getBot(gid) }
-                    if (guests.isEmpty()) return@withSendLock
-
-                    var runningMsgs = repository.getMessageListForBot(botId)
-                    val lastSpeakerId = runningMsgs.lastOrNull { it.role == "assistant" }
-                        ?.speakerBotId?.ifBlank { hostBot.id } ?: hostBot.id
-
-                    val speakers = com.example.data.managers.MultiBotSceneCoordinator.planCrossTalkSpeakers(
-                        hostBot = hostBot,
-                        guestBots = guests,
-                        lastSpeakerBotId = lastSpeakerId
-                    )
-                    val allParticipants = listOf(hostBot) + guests
-                    val baseTs = System.currentTimeMillis()
-
-                    speakers.forEachIndexed { idx, speakerBot ->
-                        val isGuestTurn = speakerBot.id != hostBot.id
-                        val others = allParticipants.filter { it.id != speakerBot.id }
-                        val isolationDirective = com.example.data.managers.MultiBotSceneCoordinator.buildMultiBotIsolationDirective(
-                            speakingBot = speakerBot,
-                            otherParticipants = others,
-                            isGuestTurn = isGuestTurn
-                        ) + "\n[SAHNE AKIŞI]: Kullanıcı sessizce izliyor; sahnedeki diğer karakterin son sözlerine veya hareketine doğal şekilde karşılık ver."
-
-                        val (aiMsg, _) = executeStreamingReplyAndPersist(
-                            bot = speakerBot,
-                            messagesForPrompt = runningMsgs,
-                            timestampHint = baseTs + (idx * 30L),
-                            storageBotId = botId,
-                            speakerBotId = if (isGuestTurn) speakerBot.id else "",
-                            speakerName = if (isGuestTurn) speakerBot.aiName.ifBlank { speakerBot.universeName } else "",
-                            extraSystemDirective = isolationDirective,
-                            skipDynamicDifficultyUpdate = true
-                        )
-                        runningMsgs = runningMsgs + aiMsg
-                    }
-                } catch (_: kotlinx.coroutines.CancellationException) {
-                    // stopped
-                } catch (e: Exception) {
-                    _errorMessage.value = extractUserFriendlyErrorMessage(e)
-                }
-            }
-        }
+        if (generationManager.isBotSending(botId) || _isSwitchingVersion.value || !AppFeatureFlags.isMultiBotSceneEnabled) return
+        generationManager.triggerCrossTalkTurn(botId = botId, botNameHint = currentBotNameHint(botId))
     }
 
     // ── Dynamic Difficulty Reset ──
@@ -2063,84 +1451,20 @@ class EmochiViewModel @JvmOverloads constructor(
     fun editMessage(msgId: String, newText: String) {
         val botId = _activeBotId.value ?: return
         val trimmedNewText = newText.trim()
-        if (trimmedNewText.isBlank() || _isSending.value || _isSwitchingVersion.value) return
-        _isSending.value = true
-
-        activeGenerationJob = viewModelScope.launch {
-            withSendLock {
-                try {
-                    _errorMessage.value = null
-                    cancelPostTurnExtraction(botId)
-                    val msgs = repository.getMessageListForBot(botId)
-                    val idx = msgs.indexOfFirst { it.id == msgId }
-                    if (idx == -1) return@withSendLock
-
-                    val isUserMsg = msgs[idx].role == "user"
-                    val editedMsg = msgs[idx].copy(text = trimmedNewText)
-
-                    if (isUserMsg) {
-                        // Roll back EVERY message after idx in reverse chronological order so every layer
-                        // of memory, hidden RAG, Living Memories, milestones & emotions unwinds cleanly!
-                        for (i in msgs.lastIndex downTo (idx + 1)) {
-                            repository.rollbackMessageTurnData(
-                                botId = botId,
-                                targetMessageId = msgs[i].id,
-                                deleteTargetMessage = true
-                            )
-                        }
-                        // Also unwind any snapshot keyed directly to the edited user message
-                        repository.rollbackMessageTurnData(
-                            botId = botId,
-                            targetMessageId = msgs[idx].id,
-                            deleteTargetMessage = false
-                        )
-                        repository.saveMessage(editedMsg)
-                        loadArchivedMemories(botId)
-                        loadEntityRelations(botId)
-                        loadHiddenRagCount(botId)
-
-                        val botToUse = repository.getBot(botId) ?: activeBot.value ?: return@withSendLock
-                        val truncatedList = msgs.subList(0, idx) + editedMsg
-                        val (aiMsg, replyResult) = executeStreamingReplyAndPersist(
-                            bot = botToUse,
-                            messagesForPrompt = truncatedList,
-                            timestampHint = editedMsg.timestamp + 10L
-                        )
-                        replyResult.unlockedMilestone?.let { _milestoneEvent.tryEmit(it) }
-                        val freshBot = repository.getBot(botId) ?: botToUse
-                        val finalMsgs = truncatedList + aiMsg
-                        if (replyResult.memoryCommitSummary.hasAnyChange) {
-                            emitMemoryCommitNotice(replyResult.memoryCommitSummary, freshBot.aiName)
-                            loadArchivedMemories(botId)
-                        }
-                        schedulePostTurnMemoryExtraction(freshBot, finalMsgs, trimmedNewText, aiMsg.text, sourceMessageId = aiMsg.id)
-                    } else {
-                        // Editing an assistant message: roll back all old side-effects produced by that message first
-                        repository.rollbackMessageTurnData(
-                            botId = botId,
-                            targetMessageId = msgId,
-                            deleteTargetMessage = false
-                        )
-                        repository.saveMessage(editedMsg)
-                        loadArchivedMemories(botId)
-                        loadEntityRelations(botId)
-                        loadHiddenRagCount(botId)
-                        loadEmotionalDefenseState(botId)
-                    }
-                } catch (_: kotlinx.coroutines.CancellationException) {
-                    // Kullanıcı durdurdu
-                } catch (e: Exception) {
-                    _errorMessage.value = extractUserFriendlyErrorMessage(e)
-                }
-            }
-        }
+        if (trimmedNewText.isBlank() || generationManager.isBotSending(botId) || _isSwitchingVersion.value) return
+        generationManager.editMessage(
+            botId = botId,
+            msgId = msgId,
+            newText = trimmedNewText,
+            botNameHint = currentBotNameHint(botId)
+        )
     }
 
     fun deleteMessage(msgId: String) {
         if (_isSwitchingVersion.value) return
         val botId = _activeBotId.value
-        if (_streamingMsgId.value == msgId) {
-            stopGeneration()
+        if (botId != null && generationManager.getStreamingMessageId(botId) == msgId) {
+            generationManager.stopGeneration(botId)
         }
         viewModelScope.launch {
             if (botId != null) cancelPostTurnExtraction(botId)
@@ -2156,9 +1480,7 @@ class EmochiViewModel @JvmOverloads constructor(
 
     fun rewindToMessage(botId: String, msgId: String) {
         if (_isSwitchingVersion.value) return
-        if (_activeBotId.value == botId && _isSending.value) {
-            stopGeneration()
-        }
+        generationManager.stopGeneration(botId)
         viewModelScope.launch {
             try {
                 cancelPostTurnExtraction(botId)
@@ -2170,18 +1492,17 @@ class EmochiViewModel @JvmOverloads constructor(
             } catch (ce: kotlinx.coroutines.CancellationException) {
                 throw ce
             } catch (e: Exception) {
-                _errorMessage.value = e.message ?: "Geri alma başarısız oldu."
+                generationManager.setBotError(botId, e.message ?: "Geri alma başarısız oldu.")
             }
         }
     }
 
     fun resetChat(botId: String, fullReset: Boolean = false) {
         viewModelScope.launch {
-            if (_activeBotId.value == botId) {
-                stopGeneration()
+            generationManager.onBotResetOrDeleted(botId)
+            if (fullReset) {
+                com.example.util.ChatDraftStore.clearDraft(getApplication(), botId, flushSync = true)
             }
-            cancelPostTurnExtraction(botId)
-            lastSummarizationMsgCountMap.remove(botId)
             val currentBot = repository.getBot(botId) ?: return@launch
             repository.resetMessagesForBot(botId)
             if (fullReset) {
@@ -2202,12 +1523,8 @@ class EmochiViewModel @JvmOverloads constructor(
 
     fun deleteBot(botId: String) {
         viewModelScope.launch {
-            if (_activeBotId.value == botId) {
-                stopGeneration()
-            }
-            cancelPostTurnExtraction(botId)
-            lastSummarizationMsgCountMap.remove(botId)
-            com.example.util.ChatDraftStore.clearDraft(getApplication(), botId)
+            generationManager.onBotResetOrDeleted(botId)
+            com.example.util.ChatDraftStore.clearDraft(getApplication(), botId, flushSync = true)
             com.example.util.StoryBookmarkStore.clearAllForBot(getApplication(), botId)
             com.example.util.BotScratchpadStore.clearNote(getApplication(), botId)
             com.example.util.BotDirectorNoteStore.clearRule(getApplication(), botId)
@@ -2241,15 +1558,16 @@ class EmochiViewModel @JvmOverloads constructor(
         } catch (_: Exception) {}
     }
 
-    // ── System Prompt Debug ─────────────────────────────────────────────
-    private val _lastSystemPrompt = MutableStateFlow<String?>(null)
-    val lastSystemPrompt: StateFlow<String?> = _lastSystemPrompt.asStateFlow()
+    // ── System Prompt Debug (per-bot isolated) ──────────────────────────
+    val lastSystemPrompt: StateFlow<String?> = combine(_activeBotId, generationManager.lastSystemPromptByBotId) { botId, map ->
+        if (botId != null) map[botId] else null
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), null)
 
     fun captureSystemPrompt(bot: com.example.data.local.BotEntity, msgs: List<com.example.data.local.MessageEntity>) {
         viewModelScope.launch {
             try {
                 val prompt = repository.buildSystemPrompt(bot, userSettings.value ?: com.example.data.local.UserSettingsEntity())
-                _lastSystemPrompt.value = prompt
+                generationManager.setLastSystemPrompt(bot.id, prompt)
             } catch (_: Exception) {}
         }
     }
@@ -2330,19 +1648,19 @@ class EmochiViewModel @JvmOverloads constructor(
     fun cloneBot(sourceBotId: String, onComplete: ((String) -> Unit)? = null) {
         viewModelScope.launch {
             try {
-                _isSending.value = true
+                _localBusy.value = true
                 val cloned = repository.cloneBot(sourceBotId)
                 if (cloned != null) {
                     setActiveBotId(cloned.id)
                     _uiState.value = UiState.Chat(cloned.id)
                     onComplete?.invoke(cloned.id)
                 } else {
-                    _errorMessage.value = "Bot kopyalanamadı: Kaynak bot bulunamadı."
+                    setScopedError("Bot kopyalanamadı: Kaynak bot bulunamadı.")
                 }
             } catch (e: Exception) {
-                _errorMessage.value = "Bot kopyalanırken hata oluştu: ${e.message}"
+                setScopedError("Bot kopyalanırken hata oluştu: ${e.message}")
             } finally {
-                _isSending.value = false
+                _localBusy.value = false
             }
         }
     }
@@ -2352,79 +1670,14 @@ class EmochiViewModel @JvmOverloads constructor(
     }
 
     fun retryWithSoftenedPrompt(botId: String) {
-        if (_isSending.value) return
-        _isSending.value = true
-
-        activeGenerationJob = viewModelScope.launch {
-            withSendLock {
-                val currentBot = activeBot.value ?: repository.getBot(botId) ?: return@withSendLock
-                try {
-                    _errorMessage.value = null
-                    val msgs = repository.getMessageListForBot(botId)
-                    if (msgs.isEmpty()) return@withSendLock
-
-                    if (msgs.last().role == "assistant" && msgs.last().status == "failed") {
-                        repository.deleteMessage(msgs.last().id)
-                    }
-
-                    val currentMsgs = repository.getMessageListForBot(botId)
-                    if (currentMsgs.isEmpty() || currentMsgs.last().role != "user") return@withSendLock
-
-                    val now = System.currentTimeMillis()
-                    val (_, replyResult) = executeStreamingReplyAndPersist(
-                        bot = currentBot,
-                        messagesForPrompt = currentMsgs,
-                        literaryFramingMode = true,
-                        timestampHint = now
-                    )
-                    val freshBot = repository.getBot(botId) ?: currentBot
-                    repository.saveBot(freshBot.copy(updatedAt = System.currentTimeMillis()))
-                    replyResult.unlockedMilestone?.let { _milestoneEvent.tryEmit(it) }
-                } catch (_: kotlinx.coroutines.CancellationException) {
-                    // Kullanıcı durdurdu
-                } catch (e: Exception) {
-                    val friendlyMsg = extractUserFriendlyErrorMessage(e)
-                    _errorMessage.value = friendlyMsg
-                }
-            }
-        }
+        if (generationManager.isBotSending(botId) || _isSwitchingVersion.value) return
+        generationManager.retryWithSoftenedPrompt(botId = botId, botNameHint = currentBotNameHint(botId))
     }
 
     fun continueStoryScene() {
         val botId = _activeBotId.value ?: return
-        if (_isSending.value || _isSwitchingVersion.value) return
-        _isSending.value = true
-
-        activeGenerationJob = viewModelScope.launch {
-            withSendLock {
-                val currentBot = activeBot.value ?: _immediateBotCache.value ?: repository.getBot(botId) ?: return@withSendLock
-                try {
-                    _errorMessage.value = null
-                    val currentMsgs = repository.getMessageListForBot(botId)
-                    val continuationPromptMsg = MessageEntity(
-                        id = "continue_scene_prompt_${System.currentTimeMillis()}",
-                        botId = botId,
-                        role = "user",
-                        text = "[SAHNEYİ DEVAM ETTİR]: Kullanıcının yeni bir mesaj yazmasına gerek kalmadan, mevcut roman sahnesini karakterin yeni bir eylemi, iç sesi (*...*) ve diyaloğuyla (\"...\") 2 ila 4 paragraf halinde doğrudan devam ettir.",
-                        timestamp = System.currentTimeMillis()
-                    )
-                    val now = System.currentTimeMillis()
-                    val (_, replyResult) = executeStreamingReplyAndPersist(
-                        bot = currentBot,
-                        messagesForPrompt = currentMsgs + continuationPromptMsg,
-                        timestampHint = now
-                    )
-                    val freshBot = repository.getBot(botId) ?: currentBot
-                    repository.saveBot(freshBot.copy(updatedAt = System.currentTimeMillis()))
-                    replyResult.unlockedMilestone?.let { _milestoneEvent.tryEmit(it) }
-                } catch (_: kotlinx.coroutines.CancellationException) {
-                    // Kullanıcı durdurdu
-                } catch (e: Exception) {
-                    val friendlyMsg = extractUserFriendlyErrorMessage(e)
-                    _errorMessage.value = friendlyMsg
-                }
-            }
-        }
+        if (generationManager.isBotSending(botId) || _isSwitchingVersion.value) return
+        generationManager.continueStoryScene(botId = botId, botNameHint = currentBotNameHint(botId))
     }
 
     fun createPresetBot(preset: BotEntity): Boolean {
@@ -2433,7 +1686,7 @@ class EmochiViewModel @JvmOverloads constructor(
         }
         _isCreatingFromTemplate.value = true
         stopSpeaking()
-        _errorMessage.value = null
+        _globalErrorMessage.value = null
 
         val (botToSave, _) = repository.prepareBotFromTemplate(preset)
         val now = botToSave.updatedAt

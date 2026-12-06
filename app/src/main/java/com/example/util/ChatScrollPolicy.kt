@@ -1,20 +1,28 @@
 package com.example.util
 
+import com.example.data.local.MessageEntity
+
 /**
  * Pure, deterministic scroll policy for [com.example.ui.screens.ChatScreen].
  *
- * Phase 6 User-Controlled Reading Policy:
- * 1. Sending a new message scrolls ONCE so the top of the new AI reply (and/or user turn above it)
- *    is comfortably visible — allowing natural top-to-bottom reading as tokens stream in.
- * 2. NEVER auto-scrolls during token streaming, upon streaming completion, on regenerate, on version
- *    switching (`‹ 1 / N ›`), or when the keyboard opens.
- * 3. Shows the floating Mor Cam scroll-to-bottom (`↓`) button whenever the viewport is not at the
- *    true bottom (`canScrollForward && !isAtBottom`), and only scrolls to bottom on explicit tap.
+ * User-Controlled Reading & Comfort Policy:
+ * 1. Sending a new turn captures the full pre-send message ID set so we NEVER falsely match
+ *    or jump backward to an older message 2-3 turns up.
+ * 2. When the newly sent user message appears, the timeline smoothly reveals it at the bottom.
+ * 3. When the brand-new AI reply mounts and streams, the viewport gently glides downward ONLY
+ *    as needed to reveal incoming lines UNTIL the AI bubble's TOP reaches [comfortableTopPx]
+ *    (safely below the top header & fade mask). The instant line 1 rests at [comfortableTopPx],
+ *    auto-scrolling stops completely (`0f`) so the user reads naturally from the beginning while
+ *    longer replies continue streaming quietly below the fold.
+ * 4. Any real user drag immediately cancels turn auto-positioning (zero tug-of-war).
+ * 5. The floating Mor Cam "En Aşağı İn" (`↓`) button appears ONLY when the user has scrolled
+ *    at least [MIN_MESSAGES_ABOVE_BOTTOM_FOR_FAB] (2+) messages above the bottom.
  */
 object ChatScrollPolicy {
 
     const val DEFAULT_BOTTOM_TOLERANCE_PX: Int = 80
     const val STREAM_SCROLL_THROTTLE_MS: Long = 120L
+    const val MIN_MESSAGES_ABOVE_BOTTOM_FOR_FAB: Int = 2
 
     /**
      * Returns true when the list is positioned at or within [tolerancePx] of the true bottom.
@@ -38,17 +46,40 @@ object ChatScrollPolicy {
     }
 
     /**
-     * Returns true when the floating Mor Cam "scroll to bottom" (`↓`) button should be shown:
-     * any time there is unread content below the current viewport.
+     * Returns true when the floating Mor Cam "En Aşağı İn" (`↓`) button should be shown:
+     * only when the user has scrolled at least [minMessagesAboveBottom] (default 2) messages
+     * above the last message in the timeline — never cluttering the screen while reading the
+     * current/latest AI reply from its top.
      */
     fun shouldShowScrollToBottomButton(
         canScrollForward: Boolean,
-        isAtBottom: Boolean
-    ): Boolean = canScrollForward && !isAtBottom
+        isAtBottom: Boolean,
+        lastMessageLazyIndex: Int,
+        lastVisibleIndex: Int?,
+        minMessagesAboveBottom: Int = MIN_MESSAGES_ABOVE_BOTTOM_FOR_FAB
+    ): Boolean {
+        if (!canScrollForward || isAtBottom) return false
+        if (lastMessageLazyIndex < 0) return false
+        val visibleIdx = lastVisibleIndex ?: return false
+        val messagesBelowViewport = (lastMessageLazyIndex - visibleIdx).coerceAtLeast(0)
+        return messagesBelowViewport >= minMessagesAboveBottom.coerceAtLeast(1)
+    }
 
     /**
-     * Computes the LazyColumn index to align when a newly sent turn begins so the top of the
-     * new assistant reply is comfortably visible without chasing the bottom.
+     * Finds the index in [visibleMessages] of the newest message with [role] that was NOT
+     * present in [preSendMessageIds].
+     *
+     * Checking against the full pre-send ID set guarantees we NEVER falsely match an older
+     * message 2-3 turns back before the new message has mounted.
+     */
+    fun findNewlyArrivedMessageIndex(
+        visibleMessages: List<MessageEntity>,
+        preSendMessageIds: Set<String>,
+        role: String
+    ): Int = visibleMessages.indexOfLast { it.role == role && it.id !in preSendMessageIds }
+
+    /**
+     * Computes the LazyColumn index corresponding to [messageIndexInVisible].
      */
     fun computeNewTurnTopScrollIndex(
         hasLoadOlderHeader: Boolean,
@@ -58,6 +89,41 @@ object ChatScrollPolicy {
         if (totalLazyItems <= 0 || messageIndexInVisible < 0) return null
         val rawIndex = messageIndexInVisible + if (hasLoadOlderHeader) 1 else 0
         return rawIndex.coerceIn(0, totalLazyItems - 1)
+    }
+
+    /**
+     * Computes the exact downward scroll delta (in pixels, >= 0f) needed to smoothly reveal
+     * a newly arriving/growing AI reply from its BEGINNING without EVER pushing its top
+     * above [comfortableTopPx] (below the top bar & fade mask).
+     *
+     * - Short/medium replies: smoothly reveal every line as it streams in.
+     * - Long replies: glide up until line 1 of the AI reply sits squarely at [comfortableTopPx],
+     *   then return `0f` so reading stays rock-solid from the beginning.
+     */
+    fun computeAiReplyTopAnchorScrollDeltaPx(
+        bubbleTopPx: Int,
+        bubbleBottomPx: Int,
+        comfortableTopPx: Int,
+        viewportBottomPx: Int
+    ): Float {
+        val overflowBelow = (bubbleBottomPx - viewportBottomPx).coerceAtLeast(0)
+        if (overflowBelow <= 0) return 0f
+        val headroomAboveTop = (bubbleTopPx - comfortableTopPx).coerceAtLeast(0)
+        if (headroomAboveTop <= 0) return 0f
+        return minOf(overflowBelow, headroomAboveTop).toFloat()
+    }
+
+    /**
+     * Computes a negative scroll delta (scroll UP) when a regenerated/active AI bubble's top
+     * is currently clipped above [comfortableTopPx], returning `0f` if its top is already
+     * cleanly visible at or below [comfortableTopPx].
+     */
+    fun computeTopClipRecoveryDeltaPx(
+        bubbleTopPx: Int,
+        comfortableTopPx: Int
+    ): Float {
+        val clippedAbove = comfortableTopPx - bubbleTopPx
+        return if (clippedAbove > 0) -clippedAbove.toFloat() else 0f
     }
 
     /**
@@ -95,8 +161,8 @@ object ChatScrollPolicy {
     }
 
     /**
-     * Phase 6 strict rule: NEVER auto-scroll during streaming chunks so users can read
-     * smoothly from the top of the response without fighting the viewport.
+     * Strict rule: NEVER blindly yank the viewport to the bottom on every streaming chunk;
+     * use [computeAiReplyTopAnchorScrollDeltaPx] to anchor from the reply's beginning instead.
      */
     fun shouldAutoScrollOnStreamChunk(
         chunk: String?,

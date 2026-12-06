@@ -45,6 +45,9 @@ class EmochiApplication : Application(), ImageLoaderFactory {
         @Volatile
         private var sharedRepository: EmochiRepository? = null
 
+        @Volatile
+        private var sharedGenerationManager: com.example.data.managers.BackgroundChatGenerationManager? = null
+
         /**
          * Process-wide shared repository instance so UI ViewModel and all background Workers
          * share a single CoroutineScope, Moshi instance, and MemoryVectorCache without leaks.
@@ -55,6 +58,19 @@ class EmochiApplication : Application(), ImageLoaderFactory {
                     AppDatabase.getInstance(context.applicationContext),
                     context.applicationContext
                 ).also { sharedRepository = it }
+            }
+        }
+
+        /**
+         * Process-wide per-bot generation engine so AI responses keep streaming and saving
+         * even when the user exits the app, switches bots, or locks the screen.
+         */
+        fun getSharedGenerationManager(context: Context): com.example.data.managers.BackgroundChatGenerationManager {
+            return sharedGenerationManager ?: synchronized(this) {
+                sharedGenerationManager ?: com.example.data.managers.BackgroundChatGenerationManager(
+                    context = context.applicationContext,
+                    repository = getSharedRepository(context)
+                ).also { sharedGenerationManager = it }
             }
         }
 
@@ -209,6 +225,7 @@ class EmochiApplication : Application(), ImageLoaderFactory {
     override fun onCreate() {
         super.onCreate()
         AppFeatureFlags.init(this)
+        com.example.util.ChatDraftStore.init(this)
         configureLlmTemperatureInterceptor()
         try {
             com.example.data.managers.BackupSnapshotManager.cleanupLegacyExternalBackups(this)

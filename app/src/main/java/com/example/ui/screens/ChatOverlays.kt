@@ -449,7 +449,8 @@ internal fun ChatFloatingErrorBanner(
     topInsetPadding: Dp,
     onRetryFromBanner: (() -> Unit)?,
     onClearError: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    isSending: Boolean = false
 ) {
     AnimatedVisibility(
         visible = !errorMessage.isNullOrBlank(),
@@ -525,10 +526,11 @@ internal fun ChatFloatingErrorBanner(
                     if (onRetryFromBanner != null) {
                         Box(
                             modifier = Modifier
+                                .graphicsLayer { alpha = if (isSending) 0.45f else 1f }
                                 .clip(RoundedCornerShape(10.dp))
                                 .background(Color(0x4DF87171))
                                 .border(1.dp, Color(0x88FCA5A5), RoundedCornerShape(10.dp))
-                                .clickable { onRetryFromBanner(); onClearError() }
+                                .clickable(enabled = !isSending) { onRetryFromBanner(); onClearError() }
                                 .padding(horizontal = 10.dp, vertical = 5.dp)
                         ) {
                             Text(
@@ -1759,23 +1761,39 @@ internal fun ChatEditMessageModal(
     initialText: String,
     isUserMessage: Boolean,
     onDismiss: () -> Unit,
-    onSave: (String) -> Unit
+    onSave: (String) -> Unit,
+    messageId: String = ""
 ) {
-    var draftText by remember(initialText) { mutableStateOf(initialText) }
+    var draftText by remember(messageId, initialText) { mutableStateOf(initialText) }
     val focusRequester = remember { FocusRequester() }
     val haptic = LocalHapticFeedback.current
+    val keyboardController = androidx.compose.ui.platform.LocalSoftwareKeyboardController.current
+    val focusManager = androidx.compose.ui.platform.LocalFocusManager.current
     val trimmed = draftText.trim()
     val canSave = trimmed.isNotBlank() && trimmed != initialText.trim()
 
-    LaunchedEffect(Unit) {
+    val dismissCleanly: () -> Unit = {
+        keyboardController?.hide()
+        focusManager.clearFocus(force = true)
+        onDismiss()
+    }
+
+    LaunchedEffect(messageId) {
         delay(120L)
-        try { focusRequester.requestFocus() } catch (_: Exception) {}
+        try {
+            focusRequester.requestFocus()
+            keyboardController?.show()
+        } catch (_: Exception) {}
     }
 
     MorCamBottomSheetShell(
-        onDismissRequest = onDismiss,
+        onDismissRequest = dismissCleanly,
         title = if (isUserMessage) "Mesajını Düzenle" else "Yanıtı Düzenle",
-        subtitle = "Sohbet akışı kaydırılmadan güvenli olarak güncellenir",
+        subtitle = if (isUserMessage) {
+            "Kaydedildiğinde bu mesajdan sonraki yanıt yeniden üretilir"
+        } else {
+            "Sohbet akışı kaydırılmadan güvenli olarak güncellenir"
+        },
         icon = Icons.Default.Edit
     ) {
         Column(
@@ -1791,10 +1809,10 @@ internal fun ChatEditMessageModal(
                 singleLine = false,
                 minHeight = 140.dp,
                 testTag = "chat_edit_message_input",
+                focusRequester = focusRequester,
                 modifier = Modifier
                     .fillMaxWidth()
                     .heightIn(min = 140.dp, max = 300.dp)
-                    .focusRequester(focusRequester)
             )
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -1813,7 +1831,7 @@ internal fun ChatEditMessageModal(
                 ) {
                     MorCamCapsuleButton(
                         text = "İptal",
-                        onClick = onDismiss,
+                        onClick = dismissCleanly,
                         variant = MorCamButtonVariant.Secondary,
                         testTag = "chat_edit_message_cancel"
                     )
@@ -1822,6 +1840,8 @@ internal fun ChatEditMessageModal(
                         onClick = {
                             if (trimmed.isNotBlank()) {
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                keyboardController?.hide()
+                                focusManager.clearFocus(force = true)
                                 onSave(trimmed)
                             }
                         },

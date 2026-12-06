@@ -1525,6 +1525,7 @@ fun BookReaderView(
                     }
                 } else {
                     CustomAiBookCanvas(
+                        botId = bot.id,
                         messages = messages,
                         choices = customAiChoices,
                         isSending = isSending,
@@ -1717,6 +1718,7 @@ private fun CosmicChoicePulseOverlay(
  */
 @Composable
 private fun CustomAiBookCanvas(
+    botId: String,
     messages: List<MessageEntity>,
     choices: List<BookChoiceParser.ParsedBookChoice>,
     isSending: Boolean,
@@ -1727,17 +1729,77 @@ private fun CustomAiBookCanvas(
     onSendCustomText: (String) -> Unit,
     onClearError: () -> Unit
 ) {
-    var freeInput by remember { mutableStateOf("") }
-    val listState = rememberLazyListState()
+    val context = LocalContext.current
+    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    val keyboardController = androidx.compose.ui.platform.LocalSoftwareKeyboardController.current
+    val focusManager = androidx.compose.ui.platform.LocalFocusManager.current
+    val draftKey = remember(botId) { "book_free_$botId" }
 
-    LaunchedEffect(messages.size, choices.size) {
-        val lastIdx = (listState.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)
-        if (messages.isNotEmpty() && lastIdx >= 0) {
-            try {
-                listState.animateScrollToItem(lastIdx)
-            } catch (ce: kotlinx.coroutines.CancellationException) {
-                throw ce
-            } catch (_: Exception) {}
+    var freeInput by remember(draftKey) {
+        mutableStateOf(com.example.util.ChatDraftStore.loadDraft(context, draftKey))
+    }
+    val latestFreeInput by androidx.compose.runtime.rememberUpdatedState(freeInput)
+
+    LaunchedEffect(draftKey, freeInput) {
+        kotlinx.coroutines.delay(180L)
+        com.example.util.ChatDraftStore.saveDraft(context, draftKey, freeInput)
+    }
+
+    androidx.compose.runtime.DisposableEffect(draftKey, lifecycleOwner) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_PAUSE ||
+                event == androidx.lifecycle.Lifecycle.Event.ON_STOP
+            ) {
+                com.example.util.ChatDraftStore.saveDraft(
+                    context = context,
+                    botId = draftKey,
+                    rawText = latestFreeInput,
+                    flushSync = true
+                )
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            com.example.util.ChatDraftStore.saveDraft(
+                context = context,
+                botId = draftKey,
+                rawText = latestFreeInput,
+                flushSync = true
+            )
+        }
+    }
+
+    val listState = remember(botId) { androidx.compose.foundation.lazy.LazyListState() }
+
+    // Scroll smartly: new AI chapters anchor at their beginning (paragraph 1), while user turns / loading reveal bottom.
+    val lastMsgId = messages.lastOrNull()?.id
+    val lastMsgRole = messages.lastOrNull()?.role
+    LaunchedEffect(botId, messages.size, lastMsgId, isSending) {
+        if (messages.isEmpty()) return@LaunchedEffect
+        androidx.compose.runtime.withFrameNanos { }
+        val total = listState.layoutInfo.totalItemsCount
+        if (total <= 0) return@LaunchedEffect
+        val targetIdx = if (!isSending && lastMsgRole == "assistant") {
+            messages.lastIndex.coerceIn(0, total - 1)
+        } else {
+            (total - 1).coerceAtLeast(0)
+        }
+        try {
+            listState.animateScrollToItem(targetIdx)
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
+        } catch (_: Exception) {}
+    }
+
+    val submitFreeInput: () -> Unit = {
+        val text = freeInput.trim()
+        if (text.isNotBlank() && !isSending) {
+            freeInput = ""
+            com.example.util.ChatDraftStore.clearDraft(context, draftKey, flushSync = true)
+            keyboardController?.hide()
+            focusManager.clearFocus(force = true)
+            onSendCustomText(text)
         }
     }
 
@@ -1969,6 +2031,13 @@ private fun CustomAiBookCanvas(
                     onValueChange = { freeInput = it },
                     placeholder = { Text("Kendi hamleni yaz...", color = MorCamTokens.LavenderMuted, fontSize = 13.5.sp) },
                     singleLine = true,
+                    keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
+                        capitalization = androidx.compose.ui.text.input.KeyboardCapitalization.Sentences,
+                        imeAction = androidx.compose.ui.text.input.ImeAction.Send
+                    ),
+                    keyboardActions = androidx.compose.foundation.text.KeyboardActions(
+                        onSend = { submitFreeInput() }
+                    ),
                     shape = RoundedCornerShape(50),
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedBorderColor = Color(0xFFD8B4FE),
@@ -1986,11 +2055,7 @@ private fun CustomAiBookCanvas(
                         .clip(CircleShape)
                         .background(MorCamTokens.PrimaryButtonFill)
                         .border(1.dp, MorCamTokens.RimGradient, CircleShape)
-                        .clickable(enabled = freeInput.isNotBlank()) {
-                            val text = freeInput.trim()
-                            freeInput = ""
-                            onSendCustomText(text)
-                        },
+                        .clickable(enabled = freeInput.isNotBlank()) { submitFreeInput() },
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(

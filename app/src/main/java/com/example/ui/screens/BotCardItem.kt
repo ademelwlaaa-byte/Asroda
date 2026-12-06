@@ -71,6 +71,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.example.R
@@ -289,7 +290,9 @@ fun BotCardItem(
     staggerIndex: Int = 0,
     lastMessagePreview: String? = null,
     branchCount: Int = 0,
-    onOpenBranchTree: ((BotEntity) -> Unit)? = null
+    onOpenBranchTree: ((BotEntity) -> Unit)? = null,
+    isGenerating: Boolean = false,
+    hasDraftOverride: Boolean? = null
 ) {
     val motionConfig = LocalCosmicMotionConfig.current
     val motionPolicy = LocalCosmicMotionPolicy.current
@@ -756,12 +759,31 @@ fun BotCardItem(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        BotCardGlassTagPill(
-                            icon = primaryTag.first,
-                            label = primaryTag.second
-                        )
-                        val hasDraft = remember(bot.id) {
-                            com.example.util.ChatDraftStore.hasDraft(context, bot.id)
+                        val reactiveDraftIds by com.example.util.ChatDraftStore.draftBotIds.collectAsStateWithLifecycle()
+                        val hasDraft = hasDraftOverride ?: (bot.id in reactiveDraftIds)
+                        if (isGenerating) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(BotCardPillShape)
+                                    .background(Color(0x7A2E1065))
+                                    .border(BorderStroke(1.dp, Color(0xDDE9D5FF)), BotCardPillShape)
+                                    .padding(horizontal = 9.dp, vertical = 4.dp)
+                                    .testTag("bot_generating_badge_${bot.id}")
+                            ) {
+                                Text(
+                                    text = "✦ Yazıyor...",
+                                    fontFamily = LiterarySerifFontFamily,
+                                    color = Color(0xFFF5F3FF),
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1
+                                )
+                            }
+                        } else {
+                            BotCardGlassTagPill(
+                                icon = primaryTag.first,
+                                label = primaryTag.second
+                            )
                         }
                         if (bot.parentBotId.isNotBlank()) {
                             Box(
@@ -773,7 +795,7 @@ fun BotCardItem(
                                     .testTag("bot_is_branch_badge_${bot.id}")
                             ) {
                                 Text(
-                                    text = "🌿 Dal",
+                                    text = if (hasDraft) "🌿 Dal • Taslak" else "🌿 Dal",
                                     fontFamily = LiterarySerifFontFamily,
                                     color = Color(0xFFD1FAE5),
                                     fontSize = 11.sp,
@@ -792,7 +814,7 @@ fun BotCardItem(
                                     .testTag("bot_branches_pill_${bot.id}")
                             ) {
                                 Text(
-                                    text = "🌿 +$branchCount dal",
+                                    text = if (hasDraft) "🌿 +$branchCount • Taslak" else "🌿 +$branchCount dal",
                                     fontFamily = LiterarySerifFontFamily,
                                     color = Color(0xFFD1FAE5),
                                     fontSize = 11.sp,

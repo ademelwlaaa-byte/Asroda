@@ -660,18 +660,21 @@ class BotLifecycleAndRollbackManager(
         } else {
             msg
         }
-        if (sanitizedMsg.text.isBlank() && sanitizedMsg.status != "streaming") return
+        val isStreamingPlaceholder = sanitizedMsg.status == "streaming"
+        if (sanitizedMsg.text.isBlank() && !isStreamingPlaceholder) return
         messageDao.insertMessage(sanitizedMsg)
-        try {
-            val bot = botDao.getBotById(msg.botId)
-            if (bot != null) {
-                val ts = maxOf(bot.lastMessageTimestamp, msg.timestamp)
-                if (ts != bot.lastMessageTimestamp) {
-                    botDao.insertOrUpdate(bot.copy(lastMessageTimestamp = ts, updatedAt = System.currentTimeMillis()))
+        if (!isStreamingPlaceholder && sanitizedMsg.text.isNotBlank()) {
+            try {
+                val bot = botDao.getBotById(msg.botId)
+                if (bot != null) {
+                    val ts = maxOf(bot.lastMessageTimestamp, msg.timestamp)
+                    if (ts != bot.lastMessageTimestamp) {
+                        botDao.insertOrUpdate(bot.copy(lastMessageTimestamp = ts, updatedAt = System.currentTimeMillis()))
+                    }
                 }
-            }
-        } catch (ce: CancellationException) { throw ce } catch (_: Exception) {}
-        autoBackupToStorage()
+            } catch (ce: CancellationException) { throw ce } catch (_: Exception) {}
+            autoBackupToStorage()
+        }
     }
 
     suspend fun deleteEmptyMessages() {

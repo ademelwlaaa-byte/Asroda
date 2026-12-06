@@ -109,6 +109,13 @@ internal fun ChatBottomInputDock(
     onTriggerCrossTalk: (() -> Unit)? = null
 ) {
     val isMultiBotSceneEnabled by com.example.util.AppFeatureFlags.multiBotScene.collectAsStateWithLifecycle()
+    val keyboardController = androidx.compose.ui.platform.LocalSoftwareKeyboardController.current
+    val focusManager = androidx.compose.ui.platform.LocalFocusManager.current
+    val sendAndDismissKeyboard: (String) -> Unit = { text ->
+        keyboardController?.hide()
+        focusManager.clearFocus(force = true)
+        onSendMessage(text)
+    }
     Box(modifier = Modifier.fillMaxWidth()) {
         Column(
             modifier = Modifier
@@ -125,8 +132,12 @@ internal fun ChatBottomInputDock(
                 blurredBgBitmap = blurredBgBitmap,
                 onDismiss = onDismissPlusToolkit,
                 onOpenStarredSheet = onOpenStarredSheet,
-                onContinueScene = onContinueScene,
-                onSendPrompt = onSendMessage,
+                onContinueScene = {
+                    keyboardController?.hide()
+                    focusManager.clearFocus(force = true)
+                    onContinueScene()
+                },
+                onSendPrompt = sendAndDismissKeyboard,
                 onUpdateInputText = onInputTextChange,
                 onCopyTranscript = onCopyTranscript,
                 onShareTranscript = onShareTranscript,
@@ -158,7 +169,12 @@ internal fun ChatBottomInputDock(
                                     )
                                 )
                                 .border(BorderStroke(0.95.dp, Color(0xCCFBBF24)), RoundedCornerShape(50))
-                                .clickable(enabled = !isSending) { onTriggerCrossTalk() }
+                                .clickable(enabled = !isSending) {
+                                    keyboardController?.hide()
+                                    focusManager.clearFocus(force = true)
+                                    onDismissPlusToolkit()
+                                    onTriggerCrossTalk()
+                                }
                                 .padding(horizontal = 11.dp, vertical = 5.dp)
                                 .testTag("multi_bot_crosstalk_button")
                         ) {
@@ -202,7 +218,7 @@ internal fun ChatBottomInputDock(
                 isSending = isSending,
                 canEditLastMessage = canEditLastMessage,
                 refGlassBitmaps = refGlassBitmaps,
-                onSendMessage = onSendMessage,
+                onSendMessage = sendAndDismissKeyboard,
                 onEditLastMessage = onEditLastMessage
             )
 
@@ -322,7 +338,7 @@ internal fun ChatBottomInputDock(
                                 if (text.isNotBlank() && !isSending) {
                                     onTriggerSendBurst()
                                     onInputTextChange("")
-                                    onSendMessage(text)
+                                    sendAndDismissKeyboard(text)
                                 }
                             }
                         }
@@ -332,16 +348,21 @@ internal fun ChatBottomInputDock(
                     if (canStopNow) {
                         Box(
                             modifier = Modifier
-                                .size(30.dp)
+                                .size(34.dp)
                                 .clip(CircleShape)
-                                .border(1.1.dp, Color(0xFFE9D5FF), CircleShape),
+                                .background(
+                                    Brush.radialGradient(
+                                        listOf(Color(0xE67E1D4E), Color(0xD93B0D2C))
+                                    )
+                                )
+                                .border(1.3.dp, Color(0xFFFCA5A5), CircleShape),
                             contentAlignment = Alignment.Center
                         ) {
                             Box(
                                 modifier = Modifier
-                                    .size(11.dp)
+                                    .size(12.dp)
                                     .clip(RoundedCornerShape(3.dp))
-                                    .border(1.2.dp, Color.White, RoundedCornerShape(3.dp))
+                                    .background(Color.White)
                             )
                         }
                     } else {
@@ -569,6 +590,7 @@ private fun ChatQuickCardsGlassPlate(
             }
         }
 
+        val quickHaptic = androidx.compose.ui.platform.LocalHapticFeedback.current
         Row(modifier = Modifier.fillMaxSize()) {
             Box(
                 modifier = Modifier
@@ -579,6 +601,7 @@ private fun ChatQuickCardsGlassPlate(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null
                     ) {
+                        quickHaptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.TextHandleMove)
                         onSendMessage("Mevcut sahneyi kesmeden ortam atmosferini, karakterin iç sesini ve duygusal gerilimi edebi olarak derinleştir.")
                     }
             )
@@ -591,6 +614,7 @@ private fun ChatQuickCardsGlassPlate(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null
                     ) {
+                        quickHaptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.TextHandleMove)
                         onSendMessage("Şu anki roman kurgusunda yapabileceğim 3 farklı dramatik hamle (1. Karanlık/Riskli hamle, 2. Tutkulu/Duygusal hamle, 3. Stratejik hamle) öner ve sahneyi sürdür.")
                     }
             )
@@ -602,7 +626,10 @@ private fun ChatQuickCardsGlassPlate(
                         enabled = canEditLastMessage,
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null,
-                        onClick = onEditLastMessage
+                        onClick = {
+                            quickHaptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.TextHandleMove)
+                            onEditLastMessage()
+                        }
                     )
             )
         }
@@ -610,7 +637,7 @@ private fun ChatQuickCardsGlassPlate(
 }
 
 /**
- * Floating Mor Cam "En Aşağı İn" button shown when the user scrolls >= 3 messages above the bottom.
+ * Floating Mor Cam "En Aşağı İn" button shown when the user scrolls >= 2 messages above the bottom.
  */
 @Composable
 internal fun ChatScrollToBottomFab(
@@ -665,7 +692,7 @@ internal fun ChatScrollToBottomFab(
                     onClick = onClick
                 )
                 .testTag("chat_scroll_to_bottom_button")
-                .padding(horizontal = 14.dp, vertical = 8.dp)
+                .padding(horizontal = 15.dp, vertical = 10.dp)
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,

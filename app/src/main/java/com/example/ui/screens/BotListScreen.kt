@@ -170,6 +170,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import com.example.R
 import com.example.data.local.BotEntity
@@ -210,7 +211,8 @@ fun BotListScreen(
     onTogglePrivacy: ((BotEntity) -> Unit)? = null,
     onCloneBot: ((String) -> Unit)? = null,
     onRenameBranch: ((String, String) -> Unit)? = null,
-    lastMessagePreviewByBotId: Map<String, String> = emptyMap()
+    lastMessagePreviewByBotId: Map<String, String> = emptyMap(),
+    generatingBotIds: Set<String> = emptySet()
 ) {
     var showGlobalSettings by remember { mutableStateOf(false) }
     var showAidenStoriesMenu by remember { mutableStateOf(false) }
@@ -1051,7 +1053,8 @@ fun BotListScreen(
                             favoriteBotIds = sharedFavoriteBotIds,
                             onToggleFavorite = toggleSharedFavorite,
                             frostedBackdrop = frostedCosmicBitmap,
-                            scrollSync = 0
+                            scrollSync = 0,
+                            generatingBotIds = generatingBotIds
                         )
                     }
                 }
@@ -1324,9 +1327,13 @@ fun ChatsTabContent(
     onToggleFavorite: ((String) -> Unit)? = null,
     frostedBackdrop: ImageBitmap? = null,
     scrollSync: Int = 0,
-    lastMessagePreviewByBotId: Map<String, String> = emptyMap()
+    lastMessagePreviewByBotId: Map<String, String> = emptyMap(),
+    generatingBotIds: Set<String> = emptySet()
 ) {
     val context = LocalContext.current
+    val keyboardController = androidx.compose.ui.platform.LocalSoftwareKeyboardController.current
+    val focusManager = androidx.compose.ui.platform.LocalFocusManager.current
+    val reactiveDraftBotIds by com.example.util.ChatDraftStore.draftBotIds.collectAsStateWithLifecycle()
     val resolvedBackdrop = frostedBackdrop ?: remember(context) {
         createFrostedGothicManorBitmap(context, R.drawable.img_botlist_cosmic_bg)
     }
@@ -1365,7 +1372,7 @@ fun ChatsTabContent(
         counts
     }
 
-    val filteredBots = remember(chatsOnlyList, chatsIdSet, searchQuery, selectedFilter, sortMode, favoriteBotIds) {
+    val filteredBots = remember(chatsOnlyList, chatsIdSet, searchQuery, selectedFilter, sortMode, favoriteBotIds, reactiveDraftBotIds) {
         val base = chatsOnlyList.filter { bot ->
             // Hide child branches from the flat main list when their root card is visible and not searching,
             // so root cards stay clean with a clickable "🌿 +N dal" pill.
@@ -1388,7 +1395,6 @@ fun ChatsTabContent(
             val matchesFav = sortMode != "favorites_only" || favoriteBotIds.contains(bot.id)
             matchesFilter && matchesQuery && matchesFav
         }
-        val draftIds = base.filter { com.example.util.ChatDraftStore.hasDraft(context, it.id) }.map { it.id }.toSet()
         val sortOrder = when (sortMode) {
             "favorites_first" -> com.example.util.BotListSortOrder.FAVORITES_FIRST
             "name_asc" -> com.example.util.BotListSortOrder.NAME_AZ
@@ -1399,7 +1405,7 @@ fun ChatsTabContent(
             bots = base,
             order = sortOrder,
             favoriteIds = favoriteBotIds,
-            draftBotIds = draftIds
+            draftBotIds = reactiveDraftBotIds
         )
     }
 
@@ -1522,6 +1528,15 @@ fun ChatsTabContent(
                                 value = searchQuery,
                                 onValueChange = onSearchQueryChange,
                                 singleLine = true,
+                                keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
+                                    imeAction = androidx.compose.ui.text.input.ImeAction.Search
+                                ),
+                                keyboardActions = androidx.compose.foundation.text.KeyboardActions(
+                                    onSearch = {
+                                        keyboardController?.hide()
+                                        focusManager.clearFocus()
+                                    }
+                                ),
                                 cursorBrush = Brush.verticalGradient(listOf(Color.White, Color(0xFFD8B4FE))),
                                 textStyle = androidx.compose.ui.text.TextStyle(
                                     fontFamily = LiterarySerifFontFamily,
@@ -2059,7 +2074,11 @@ fun ChatsTabContent(
                     bot = bot,
                     confirmDeleteId = confirmDeleteId,
                     onConfirmDeleteChange = onConfirmDeleteChange,
-                    onOpenBot = onOpenBot,
+                    onOpenBot = { id ->
+                        keyboardController?.hide()
+                        focusManager.clearFocus()
+                        onOpenBot(id)
+                    },
                     onDeleteBot = onDeleteBot,
                     onTogglePrivacy = onTogglePrivacy,
                     onCloneBot = onCloneBot,
@@ -2070,7 +2089,9 @@ fun ChatsTabContent(
                     staggerIndex = idx,
                     lastMessagePreview = lastMessagePreviewByBotId[bot.id],
                     branchCount = branchCountByRootId[bot.id] ?: 0,
-                    onOpenBranchTree = { rootBot -> branchTreeRootId = rootBot.id }
+                    onOpenBranchTree = { rootBot -> branchTreeRootId = rootBot.id },
+                    isGenerating = generatingBotIds.contains(bot.id),
+                    hasDraftOverride = reactiveDraftBotIds.contains(bot.id)
                 )
             }
         }

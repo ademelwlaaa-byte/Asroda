@@ -243,10 +243,11 @@ fun BotSettingsModal(
     var chatBgUrl by remember(bot.id) { mutableStateOf(bot.chatBgUrl) }
 
     // ── 4. Live Interactive Emotion & World Atmosphere State (100% Preserved) ──
-    var localEmotionState by remember(bot.id, bot.emotionState) {
+    // Key strictly on bot.id so background generation finishing does NOT wipe unsaved user edits.
+    var localEmotionState by remember(bot.id) {
         mutableStateOf(EmotionState.fromJson(bot.emotionState))
     }
-    var localWorldState by remember(bot.id, bot.worldAtmosphere) {
+    var localWorldState by remember(bot.id) {
         mutableStateOf(WorldState.fromJson(bot.worldAtmosphere))
     }
 
@@ -390,7 +391,18 @@ fun BotSettingsModal(
         )
     }
 
+    val settingsKeyboardController = androidx.compose.ui.platform.LocalSoftwareKeyboardController.current
+    val settingsFocusManager = androidx.compose.ui.platform.LocalFocusManager.current
+
+    fun dismissSettingsCleanly() {
+        settingsKeyboardController?.hide()
+        settingsFocusManager.clearFocus(force = true)
+        onDismiss()
+    }
+
     fun saveAndDismiss() {
+        settingsKeyboardController?.hide()
+        settingsFocusManager.clearFocus(force = true)
         val updated = buildUpdatedBotEntity()
         val cleanCast = charList.filter { it.name.isNotBlank() }
         onSave(updated, cleanCast)
@@ -490,7 +502,7 @@ fun BotSettingsModal(
                             ),
                             CircleShape
                         )
-                        .clickable { onDismiss() },
+                        .clickable { dismissSettingsCleanly() },
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
@@ -1993,7 +2005,7 @@ fun BotSettingsModal(
                             ),
                             CircleShape
                         )
-                        .clickable { onDismiss() },
+                        .clickable { dismissSettingsCleanly() },
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
