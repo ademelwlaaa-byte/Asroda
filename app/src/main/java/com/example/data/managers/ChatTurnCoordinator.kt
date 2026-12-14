@@ -972,7 +972,13 @@ class ChatTurnCoordinator(
         } catch (_: Exception) {}
 
         val cleanedText = EmochiRepository.cleanEmotionTags(response.text)
-            .ifBlank { com.example.util.ResponseSanitizer.stripAllInternalProtocolBlocks(response.text).trim() }
+            .ifBlank { com.example.util.ProtocolTagStripper.stripAllInternalProtocols(response.text).trim() }
+        val finalIncomplete = response.isIncomplete ||
+            ProviderFallbackManager.isMessageIncomplete(
+                visibleText = cleanedText,
+                finishReason = response.finishReason,
+                streamInterrupted = false
+            )
         return AiReplyResult(
             replyText = cleanedText,
             usedProvider = response.usedProvider,
@@ -985,7 +991,9 @@ class ChatTurnCoordinator(
             estimatedMessagesTokens = prepared.estimatedMessagesTokens,
             modelContextWindowTokens = prepared.modelContextWindowTokens,
             turnPromptTokens = response.promptTokens.toInt(),
-            turnCandidateTokens = response.candidateTokens.toInt()
+            turnCandidateTokens = response.candidateTokens.toInt(),
+            finishReason = response.finishReason,
+            isIncomplete = finalIncomplete
         )
     }
 
@@ -1065,11 +1073,19 @@ class ChatTurnCoordinator(
             messages = prepared.contextMessages,
             buildConfigGeminiKey = getBuildConfigKey(),
             tools = MemoryToolRegistry.CENTRAL_TOOLS,
+            customLengthHint = prepared.updatedBot.customLength,
             onVisibleDelta = onVisibleDelta,
             onFirstToken = onFirstToken,
             onResetVisibleStream = onResetVisibleStream
         )
-        finalizeNarrativeTurnResponse(prepared, messages.size, streamResult.response)
+        finalizeNarrativeTurnResponse(
+            prepared,
+            messages.size,
+            streamResult.response.copy(
+                finishReason = streamResult.finishReason.ifBlank { streamResult.response.finishReason },
+                isIncomplete = streamResult.isIncomplete || streamResult.response.isIncomplete
+            )
+        )
     }
 
     suspend fun generateOpeningMessage(

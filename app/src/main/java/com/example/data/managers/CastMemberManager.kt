@@ -24,7 +24,8 @@ class CastMemberManager(
     private val castMemberDao: CastMemberDao,
     private val emotionDao: CharacterEmotionDao,
     private val botDao: BotDao,
-    private val worldStateManager: WorldStateManager? = null
+    private val worldStateManager: WorldStateManager? = null,
+    private val memoryCheckpointDao: com.example.data.local.MemoryCheckpointDao? = null
 ) {
     companion object {
         private val TURKISH_LOCALE: Locale = Locale.forLanguageTag("tr-TR")
@@ -316,7 +317,14 @@ class CastMemberManager(
         var canonicalForEmotion = cleanName
         if (existing == null) {
             if (confidence == null && !candidateScore.isSignificant && effectiveConfidence < 45) return@withContext
-            val initialAffection = sanitizeAffectionScore(50, affectionDelta)
+            val roleLower = "$resolvedRole $normalizedRelation $cueSentence".lowercase(turkishLocale)
+            val calibratedBaseAffection = when {
+                roleLower.contains("düşman") || roleLower.contains("rakip") || roleLower.contains("hasım") || roleLower.contains("tehdit") -> 10
+                roleLower.contains("müdür") || roleLower.contains("komutan") || roleLower.contains("soğuk") || roleLower.contains("yabancı") || roleLower.contains("mesafeli") -> 30
+                roleLower.contains("arkadaş") || roleLower.contains("dost") || roleLower.contains("müttefik") || roleLower.contains("kardeş") -> 46
+                else -> 40
+            }
+            val initialAffection = sanitizeAffectionScore(calibratedBaseAffection, affectionDelta)
             val resolvedPending = pendingConfirmation ?: (effectiveConfidence in 50..70)
             val initialImportance = when {
                 effectiveConfidence >= 85 -> 75
@@ -417,6 +425,11 @@ class CastMemberManager(
                     emotionDao.deleteByCharacterName(botId, existing.name)
                 }
                 worldStateManager?.renameEntityInGraph(botId, existing.name, finalCanonicalName)
+                try {
+                    memoryCheckpointDao?.renameSubjectForBot(botId, existing.name, finalCanonicalName)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Exception) {}
             }
         } else {
             return@withContext
@@ -568,6 +581,15 @@ class CastMemberManager(
                     )
                 }
             }
+        }
+
+        // 4) Sync memory_facts.subject across active & cold-archived facts
+        if (canPromoteName && finalCanonical != oldCanonical) {
+            try {
+                memoryCheckpointDao?.renameSubjectForBot(botId, oldCanonical, finalCanonical)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Exception) {}
         }
 
         true

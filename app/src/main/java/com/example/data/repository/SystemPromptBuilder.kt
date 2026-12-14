@@ -598,43 +598,45 @@ object SystemPromptBuilder {
         // ═══════════════════════════════════════════════════════════════════════
         // P5 — UNIFIED COMPACT OPTIONAL [[STATE_JSON]] CONTRACT (Conditional Tokens)
         // ═══════════════════════════════════════════════════════════════════════
-        val hasActiveCast = activeCast.isNotEmpty()
-        val hasPendingReapp = activePendingReappraisals.isNotEmpty()
-        sb.appendLine("\n[GİZLİ DURUM BLOĞU — KULLANICIYA ASLA BAHSETME]:")
-        if (input.compactMode) {
-            val optionalFields = buildString {
-                append(",\"scene_time\":<opsiyonel>")
-                append(",\"skip\":<opsiyonel>")
-                if (hasActiveCast) append(",\"cast_emo\":<opsiyonel>")
-                if (hasPendingReapp) append(",\"reapp\":<opsiyonel>")
-                append(",\"u_tone\":<opsiyonel>")
-            }
-            sb.appendLine(
-                "Yanıtının en son satırına yalnızca şu tek satırlık JSON'ı ekle (değişmeyen opsiyonel alanları HİÇ yazma): " +
-                    "[[STATE_JSON {\"dom\":\"<duygu>\",\"dominant_emotion\":\"<duygu>\",\"int\":50,\"aff\":0,\"trs\":0,\"delta\":{\"value\":0}$optionalFields}]]"
-            )
-        } else {
-            val schemaParts = mutableListOf(
-                "\"dom\":\"<baskın duygu>\"",
-                "\"int\":<0-100>",
-                "\"aff\":<-10..+10>",
-                "\"trs\":<-10..+10>",
-                "\"scene_time\":<opsiyonel vakit: \"sabah\"|\"öğle\"|\"öğleden sonra\"|\"akşam\"|\"gece\"|\"gece yarısı\"; değişmediyse yazma>",
-                "\"skip\":<opsiyonel gün/vakit atlama: tamsayı 1/3 veya \"ertesi sabah\"; atlama yoksa HİÇ yazma>"
-            )
-            if (hasActiveCast) {
-                schemaParts.add("\"cast_emo\":<opsiyonel [{\"n\":\"İsim\",\"d\":\"duygu\",\"v\":-8..+8}]>")
-            }
-            schemaParts.add("\"trig\":<opsiyonel [\"tetiklenen konu\"]>")
-            if (hasPendingReapp) {
-                schemaParts.add("\"reapp\":<opsiyonel {\"id\":12,\"out\":\"softened|resolved|hardened\"}>")
-            }
-            schemaParts.add("\"mile\":<ÇOK NADİR opsiyonel: yalnızca 15-20 mesajda bir gerçekleşen büyük hikaye kırılması/aşk itirafı/ihanette {\"k\":\"benzersiz_anahtar\",\"t\":\"Kısa Başlık\",\"d\":\"Tek cümle\"}; sıradan turlarda ASLA yazma>")
-            schemaParts.add("\"u_tone\":<opsiyonel \"warm|hurt|tense|sarcastic|distant|playful\">")
+        if (!pureOocActive) {
+            val hasActiveCast = activeCast.isNotEmpty()
+            val hasPendingReapp = activePendingReappraisals.isNotEmpty()
+            sb.appendLine("\n[GİZLİ DURUM BLOĞU — KULLANICIYA ASLA BAHSETME]:")
+            if (input.compactMode) {
+                val optionalFields = buildString {
+                    append(",\"scene_time\":<opsiyonel>")
+                    append(",\"skip\":<opsiyonel>")
+                    if (hasActiveCast) append(",\"cast_emo\":<opsiyonel>")
+                    if (hasPendingReapp) append(",\"reapp\":<opsiyonel>")
+                    append(",\"u_tone\":<opsiyonel>")
+                }
+                sb.appendLine(
+                    "Yanıtının en son satırına yalnızca şu tek satırlık JSON'ı ekle (değişmeyen opsiyonel alanları HİÇ yazma): " +
+                        "[[STATE_JSON {\"dom\":\"<duygu>\",\"dominant_emotion\":\"<duygu>\",\"int\":50,\"aff\":0,\"trs\":0,\"delta\":{\"value\":0}$optionalFields}]]"
+                )
+            } else {
+                val schemaParts = mutableListOf(
+                    "\"dom\":\"<baskın duygu>\"",
+                    "\"int\":<0-100>",
+                    "\"aff\":<-10..+10>",
+                    "\"trs\":<-10..+10>",
+                    "\"scene_time\":<opsiyonel vakit: \"sabah\"|\"öğle\"|\"öğleden sonra\"|\"akşam\"|\"gece\"|\"gece yarısı\"; değişmediyse yazma>",
+                    "\"skip\":<opsiyonel gün/vakit atlama: tamsayı 1/3 veya \"ertesi sabah\"; atlama yoksa HİÇ yazma>"
+                )
+                if (hasActiveCast) {
+                    schemaParts.add("\"cast_emo\":<opsiyonel [{\"n\":\"İsim\",\"d\":\"duygu\",\"v\":-8..+8}]>")
+                }
+                schemaParts.add("\"trig\":<opsiyonel [\"tetiklenen konu\"]>")
+                if (hasPendingReapp) {
+                    schemaParts.add("\"reapp\":<opsiyonel {\"id\":12,\"out\":\"softened|resolved|hardened\"}>")
+                }
+                schemaParts.add("\"mile\":<ÇOK NADİR opsiyonel: yalnızca 15-20 mesajda bir gerçekleşen büyük hikaye kırılması/aşk itirafı/ihanette {\"k\":\"benzersiz_anahtar\",\"t\":\"Kısa Başlık\",\"d\":\"Tek cümle\"}; sıradan turlarda ASLA yazma>")
+                schemaParts.add("\"u_tone\":<opsiyonel \"warm|hurt|tense|sarcastic|distant|playful\">")
 
-            sb.appendLine("Yanıtının en son satırına yalnızca şu tek satırlık JSON'ı ekle (değişmeyen opsiyonel alanları HİÇ yazma; yalnızca sahnede gerçekten gerçekleştiğinde ekle):")
-            sb.appendLine("[[STATE_JSON {${schemaParts.joinToString(",")}}]]")
-            sb.appendLine("(Geriye dönük uyumluluk: \"dominant_emotion\" ve \"delta\":{\"value\":0,\"reason\":\"\"} biçimi de geçerlidir; bu bloktan asla bahsetme.)")
+                sb.appendLine("Yanıtının en son satırına yalnızca şu tek satırlık JSON'ı ekle (değişmeyen opsiyonel alanları HİÇ yazma; yalnızca sahnede gerçekten gerçekleştiğinde ekle):")
+                sb.appendLine("[[STATE_JSON {${schemaParts.joinToString(",")}}]]")
+                sb.appendLine("(Geriye dönük uyumluluk: \"dominant_emotion\" ve \"delta\":{\"value\":0,\"reason\":\"\"} biçimi de geçerlidir; bu bloktan asla bahsetme.)")
+            }
         }
 
         sb.appendLine()

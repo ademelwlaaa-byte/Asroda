@@ -42,6 +42,28 @@ class ProactiveMessageWorker(
         const val UNANSWERED_FOLLOWUP_COOLDOWN_MS = 12 * 60 * 60 * 1000L // 12 saat
         const val MAX_CONSECUTIVE_ASSISTANT_MESSAGES = 2
         const val MAX_PROACTIVE_PER_RUN = 3
+        private const val PROACTIVE_LOCK_PREFS = "asroda_proactive_spam_lock"
+
+        private fun getLastProactiveSentTs(context: Context, botId: String): Long {
+            return try {
+                context.applicationContext
+                    .getSharedPreferences(PROACTIVE_LOCK_PREFS, Context.MODE_PRIVATE)
+                    .getLong("last_proactive_$botId", 0L)
+            } catch (_: Exception) {
+                0L
+            }
+        }
+
+        private fun recordLastProactiveSentTs(context: Context, botId: String, ts: Long) {
+            try {
+                context.applicationContext
+                    .getSharedPreferences(PROACTIVE_LOCK_PREFS, Context.MODE_PRIVATE)
+                    .edit()
+                    .putLong("last_proactive_$botId", ts)
+                    .apply()
+            } catch (_: Exception) {
+            }
+        }
 
         internal fun notificationIdForBot(botId: String): Int =
             (botId.hashCode() and 0x3FFFFFFF) + 200_000
@@ -157,6 +179,16 @@ class ProactiveMessageWorker(
 
                 // Load only the latest 5 messages (never entire chat history)
                 val recentMessages = db.messageDao().getRecentMessagesForBot(bot.id, limit = 5)
+
+                // Hard spam lock: if we already sent a proactive message and user has NOT replied since, skip!
+                val lastProactiveTs = getLastProactiveSentTs(applicationContext, bot.id)
+                if (lastProactiveTs > 0L) {
+                    val userRepliedAfterProactive = recentMessages.any {
+                        it.role == "user" && it.timestamp > lastProactiveTs
+                    }
+                    if (!userRepliedAfterProactive) continue
+                }
+
                 if (!shouldSendProactiveMessage(
                         botId = bot.id,
                         proactiveEnabled = bot.proactiveEnabled,
@@ -193,6 +225,7 @@ class ProactiveMessageWorker(
                     )
                     // saveMessage also advances bot.lastMessageTimestamp atomically
                     repository.saveMessage(aiMsg)
+                    recordLastProactiveSentTs(applicationContext, bot.id, msgTs)
 
                     val displayName = if (bot.mode == "universe") {
                         bot.universeName.ifBlank { bot.aiName }

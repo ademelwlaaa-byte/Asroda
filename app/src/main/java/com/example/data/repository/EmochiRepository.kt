@@ -120,7 +120,8 @@ data class BackupSnapshot(
     val affectionEvents: List<AffectionEventEntity> = emptyList(),
     val memoryFragments: List<MemoryFragmentEntity> = emptyList(),
     val sceneTemplates: List<com.example.data.local.SceneTemplateEntity> = emptyList(),
-    val messageVersions: List<MessageVersionEntity> = emptyList()
+    val messageVersions: List<MessageVersionEntity> = emptyList(),
+    val userPersonasJson: String? = null
 )
 
 data class BackupImportSummary(
@@ -180,7 +181,9 @@ data class AiReplyResult(
     val estimatedMessagesTokens: Int = 0,
     val modelContextWindowTokens: Int = 128_000,
     val turnPromptTokens: Int = 0,
-    val turnCandidateTokens: Int = 0
+    val turnCandidateTokens: Int = 0,
+    val finishReason: String = "",
+    val isIncomplete: Boolean = false
 )
 
 object ContextMultiplierConfig {
@@ -244,7 +247,7 @@ class EmochiRepository(
         @JvmStatic
         fun cleanEmotionTags(rawText: String): String {
             if (rawText.isBlank()) return ""
-            val result = com.example.util.ResponseSanitizer.stripAllInternalProtocolBlocks(rawText)
+            val result = com.example.util.ProtocolTagStripper.stripAllInternalProtocols(rawText)
 
             val cleanLines = result.lines().filterNot { line ->
                 val trimmed = line.trim().trimStart('-', '*', '•', '>', ' ', '"', '\'').trim()
@@ -309,6 +312,8 @@ class EmochiRepository(
                 checkPrefix("[character_emotion") ||
                 checkPrefix("[world_atmosphere") ||
                 checkPrefix("[[state") ||
+                checkPrefix("[state_json") ||
+                checkPrefix("state_json") ||
                 checkPrefix("[[character_emotion") ||
                 checkPrefix("[[cast_member") ||
                 checkPrefix("[/character_emotion") ||
@@ -339,16 +344,19 @@ class EmochiRepository(
                 l.contains("character_emotion") ||
                 l.contains("world_atmosphere") ||
                 l.contains("emotion_update") ||
-                l.contains("[[state")
+                l.contains("[[state") ||
+                l.contains("[state_json")
             }
 
             val cleaned = cleanLines.joinToString("\n").trim()
             if (cleaned.isNotBlank()) return cleaned
 
             // Fallback 1: Try parsing pure JSON responses for embedded narrative text (never recycle STATE_JSON / <think>!)
-            val looksLikeInternalTagOnly = rawText.contains("[[STATE", ignoreCase = true) ||
+            val looksLikeInternalTagOnly = rawText.contains("STATE_JSON", ignoreCase = true) ||
+                rawText.contains("[[STATE", ignoreCase = true) ||
                 rawText.contains("<think>", ignoreCase = true) ||
-                rawText.contains("<reasoning>", ignoreCase = true)
+                rawText.contains("<reasoning>", ignoreCase = true) ||
+                com.example.util.ProtocolTagStripper.containsProtocolJsonSignature(rawText)
             if (!looksLikeInternalTagOnly) {
                 try {
                     val jsonMatch = Regex("""(?is)\{.*\}""").find(rawText)?.value

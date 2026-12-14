@@ -304,6 +304,8 @@ fun GlobalSettingsModal(
     var showFallbackLogModal by remember { mutableStateOf(false) }
     var showFeatureFlagsPanel by remember { mutableStateOf(false) }
     var showUpdateModal by remember { mutableStateOf(false) }
+    var showPersonaManagerModal by remember { mutableStateOf(false) }
+    var savedPersonasCount by remember { mutableIntStateOf(com.example.util.UserPersonaStore.loadPersonas(context).size) }
 
     // Inline test state for active API priority cards
     var testingActiveKey by remember { mutableStateOf<String?>(null) }
@@ -1644,6 +1646,23 @@ fun GlobalSettingsModal(
                                     }
                                 }
                             }
+
+                            GlobalGlassCard(
+                                rootSize = rootSize,
+                                blurredBg = blurredBg,
+                                contentPadding = PaddingValues(0.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                ApiHubEntryRow(
+                                    refPlates = refPlates,
+                                    icon = Icons.Default.AutoAwesome,
+                                    iconAccent = Color(0xFFD8B4FE),
+                                    title = "Kullanıcı Personaları",
+                                    subtitle = "Farklı sohbetler için birden fazla karakter kimliğini kaydet ve varsayılan seç",
+                                    badgeText = if (savedPersonasCount > 0) "$savedPersonasCount Profil" else "Ekle",
+                                    onClick = { showPersonaManagerModal = true }
+                                )
+                            }
                         }
 
                         // ═══════════════════════════════════════════════════════
@@ -2859,6 +2878,15 @@ fun GlobalSettingsModal(
                 } // end if (!isImeVisible)
             }
 
+        if (showPersonaManagerModal) {
+            UserPersonaManagerModal(
+                onDismiss = {
+                    savedPersonasCount = com.example.util.UserPersonaStore.loadPersonas(context).size
+                    showPersonaManagerModal = false
+                }
+            )
+        }
+
         // ── Mor Cam Voice Picker Dialog ──
         if (showVoicePickerDialog) {
             MorCamDialogShell(
@@ -3552,6 +3580,30 @@ private fun ActiveApiPriorityRow(
                             fontFamily = InterFontFamily,
                             maxLines = 1
                         )
+                    }
+                    if (inCooldown) {
+                        val rowContext = LocalContext.current
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(Color(0x557C3AED))
+                                .border(0.7.dp, Color(0xCCD8B4FE), RoundedCornerShape(8.dp))
+                                .clickable {
+                                    com.example.data.managers.ProviderHealthTracker.resetHealth(item.key)
+                                    Toast.makeText(rowContext, "${item.name} bekleme süresi sıfırlandı.", Toast.LENGTH_SHORT).show()
+                                }
+                                .padding(horizontal = 6.dp, vertical = 1.5.dp)
+                                .testTag("api_reset_cooldown_${item.key}")
+                        ) {
+                            Text(
+                                text = "Beklemeyi Sıfırla",
+                                color = Color.White,
+                                fontSize = 9.2.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = InterFontFamily,
+                                maxLines = 1
+                            )
+                        }
                     }
                 }
                 // U2: AI-selected small utility/support model row for ALL providers

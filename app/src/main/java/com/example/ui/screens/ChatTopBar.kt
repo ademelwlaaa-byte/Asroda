@@ -40,6 +40,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.Stop
@@ -159,6 +161,10 @@ internal fun ChatHeaderTopBar(
     onNextMatch: () -> Unit,
     onOpenStarredSheet: () -> Unit,
     onStopSpeaking: () -> Unit,
+    ttsPlaybackStateFlow: StateFlow<com.example.util.ChatTtsManager.TtsPlaybackState>? = null,
+    onToggleTtsPauseResume: (() -> Unit)? = null,
+    onCycleTtsRate: (() -> Unit)? = null,
+    onJumpToTtsMessage: ((String) -> Unit)? = null,
     branchFamilyCount: Int = 1,
     onOpenBranchTree: (() -> Unit)? = null,
     tokenMetrics: com.example.ui.viewmodel.TokenContextMetrics = com.example.ui.viewmodel.TokenContextMetrics(),
@@ -393,9 +399,13 @@ internal fun ChatHeaderTopBar(
 
             ChatSpeakingStatusBanner(
                 speakingMessageIdFlow = speakingMessageIdFlow,
+                ttsPlaybackStateFlow = ttsPlaybackStateFlow,
                 isImeVisible = isImeVisible,
                 rootSize = rootSize,
                 blurredBgBitmap = blurredBgBitmap,
+                onTogglePauseResume = onToggleTtsPauseResume,
+                onCycleSpeed = onCycleTtsRate,
+                onJumpToMessage = onJumpToTtsMessage,
                 onStopSpeaking = onStopSpeaking
             )
         }
@@ -855,64 +865,198 @@ internal fun ChatSearchBarAndNavigation(
 }
 
 /**
- * Isolated TTS status banner that collects speakingMessageIdFlow locally,
- * preventing top-level ChatScreen recompositions when TTS starts or stops.
+ * Isolated TTS 2.0 Mor Cam Mini Control Bar that collects [ttsPlaybackStateFlow] locally,
+ * preventing top-level ChatScreen recompositions when TTS starts, progresses, pauses, or stops.
  */
 @Composable
 internal fun ChatSpeakingStatusBanner(
     speakingMessageIdFlow: StateFlow<String?>,
+    ttsPlaybackStateFlow: StateFlow<com.example.util.ChatTtsManager.TtsPlaybackState>? = null,
     isImeVisible: Boolean,
     rootSize: IntSize,
     blurredBgBitmap: ImageBitmap,
+    onTogglePauseResume: (() -> Unit)? = null,
+    onCycleSpeed: (() -> Unit)? = null,
+    onJumpToMessage: ((String) -> Unit)? = null,
     onStopSpeaking: () -> Unit
 ) {
     val quick = LocalCosmicMotionPolicy.current.shouldUseQuickTransitions
     val speakingMessageId by speakingMessageIdFlow.collectAsStateWithLifecycle()
-    val isSpeaking = speakingMessageId != null
+    val fallbackFlow = remember { kotlinx.coroutines.flow.MutableStateFlow(com.example.util.ChatTtsManager.TtsPlaybackState()) }
+    val playbackState by (ttsPlaybackStateFlow ?: fallbackFlow).collectAsStateWithLifecycle()
+
+    val activeMessageId = playbackState.messageId ?: speakingMessageId
+    val isActive = playbackState.isActive || speakingMessageId != null
+    val isPaused = playbackState.isPaused
+    val isPlayingNow = playbackState.isPlaying || (speakingMessageId != null && !isPaused)
+
+    val animatedProgress by androidx.compose.animation.core.animateFloatAsState(
+        targetValue = if (isActive) playbackState.progressFraction.coerceIn(0.06f, 1f) else 0f,
+        animationSpec = tween(durationMillis = if (quick) 120 else 320),
+        label = "tts_progress"
+    )
+    val formattedRate = remember(playbackState.speechRate) {
+        val r = playbackState.speechRate
+        when {
+            kotlin.math.abs(r - 0.85f) < 0.03f -> "0.85x"
+            kotlin.math.abs(r - 1.15f) < 0.03f -> "1.15x"
+            kotlin.math.abs(r - 1.3f) < 0.03f -> "1.3x"
+            else -> "1.0x"
+        }
+    }
 
     AnimatedVisibility(
-        visible = isSpeaking && !isImeVisible,
+        visible = isActive && !isImeVisible,
         enter = fadeIn(tween(if (quick) 70 else 200)) + expandVertically(tween(if (quick) 70 else 200)),
         exit = fadeOut(tween(if (quick) 60 else 160)) + shrinkVertically(tween(if (quick) 60 else 160))
     ) {
-        Box(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 14.dp, vertical = 4.dp)
-                .clip(TopBarPillShape)
-                .aetheriaBackdropBlur(rootSize, blurredBgBitmap, alpha = 0.62f)
+                .clip(RoundedCornerShape(18.dp))
+                .aetheriaBackdropBlur(rootSize, blurredBgBitmap, alpha = 0.64f)
                 .background(SpeakingBannerBgBrush)
-                .border(BorderStroke(1.dp, MorCamTokens.RimGradient), TopBarPillShape)
-                .padding(start = 14.dp, end = 6.dp, top = 5.dp, bottom = 5.dp)
+                .border(BorderStroke(1.dp, MorCamTokens.RimGradient), RoundedCornerShape(18.dp))
+                .testTag("tts_mini_control_bar")
         ) {
             Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 10.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                // Pause / Resume Orb
+                if (onTogglePauseResume != null) {
+                    Box(
+                        modifier = Modifier
+                            .size(34.dp)
+                            .clip(CircleShape)
+                            .background(Color(0x668B5CF6))
+                            .border(1.dp, Color(0xCCD8B4FE), CircleShape)
+                            .clickable(onClick = onTogglePauseResume)
+                            .testTag("tts_pause_resume_button"),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = if (isPaused) Icons.Default.PlayArrow else Icons.Default.Pause,
+                            contentDescription = if (isPaused) "Okumayı sürdür" else "Okumayı duraklat",
+                            tint = Color.White,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+
+                // Tappable title & status -> jumps to the speaking message
                 Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable(enabled = activeMessageId != null && onJumpToMessage != null) {
+                            activeMessageId?.let { id -> onJumpToMessage?.invoke(id) }
+                        }
+                        .padding(horizontal = 4.dp, vertical = 2.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     CosmicVoiceEqualizer(
-                        active = isSpeaking,
-                        barCount = 5,
-                        color = MorCamTokens.LavenderLight,
-                        height = 15.dp
+                        active = isPlayingNow,
+                        barCount = 4,
+                        color = if (isPaused) MorCamTokens.LavenderMuted else MorCamTokens.LavenderLight,
+                        height = 14.dp
                     )
-                    Text(
-                        text = "Sesli okunuyor...",
-                        color = MorCamTokens.SilverLavenderBright,
-                        fontFamily = LiterarySerifFontFamily,
-                        fontSize = 12.5.sp,
-                        fontWeight = FontWeight.SemiBold
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = if (isPaused) "Duraklatıldı" else "Sesli okunuyor...",
+                            color = MorCamTokens.SilverLavenderBright,
+                            fontFamily = LiterarySerifFontFamily,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        val progressLabel = buildString {
+                            if (playbackState.engineLabel.isNotBlank()) {
+                                append(playbackState.engineLabel)
+                            }
+                            if (playbackState.totalSegments > 1) {
+                                if (isNotEmpty()) append(" • ")
+                                append("Bölüm ${(playbackState.currentSegmentIndex + 1).coerceAtMost(playbackState.totalSegments)}/${playbackState.totalSegments}")
+                            }
+                        }
+                        if (progressLabel.isNotBlank()) {
+                            Text(
+                                text = progressLabel,
+                                color = MorCamTokens.LavenderMuted,
+                                fontFamily = InterFontFamily,
+                                fontSize = 10.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+
+                // Quick Speed Cycle Pill (0.85x / 1.0x / 1.15x / 1.3x)
+                if (onCycleSpeed != null) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(50))
+                            .background(Color(0x553B1675))
+                            .border(0.9.dp, Color(0x99C084FC), RoundedCornerShape(50))
+                            .clickable(onClick = onCycleSpeed)
+                            .padding(horizontal = 9.dp, vertical = 6.dp)
+                            .testTag("tts_speed_cycle_button"),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = formattedRate,
+                            color = Color(0xFFF3E8FF),
+                            fontFamily = InterFontFamily,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1
+                        )
+                    }
+                }
+
+                // Stop / Close Orb
+                Box(
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(CircleShape)
+                        .background(Color(0x554C1D95))
+                        .border(0.9.dp, Color(0x99F0ABFC), CircleShape)
+                        .clickable(onClick = onStopSpeaking)
+                        .testTag("tts_stop_button"),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Close,
+                        contentDescription = "Sesli okumayı durdur",
+                        tint = Color.White,
+                        modifier = Modifier.size(16.dp)
                     )
                 }
-                MorCamChipPill(
-                    label = "Durdur",
-                    selected = true,
-                    icon = Icons.Default.Stop,
-                    onClick = onStopSpeaking
+            }
+
+            // Animated Mor Cam Progress Bar
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(2.5.dp)
+                    .background(Color(0x331B0A38))
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth(animatedProgress)
+                        .fillMaxHeight()
+                        .background(
+                            Brush.horizontalGradient(
+                                listOf(Color(0xFFA855F7), Color(0xFFE879F9), Color(0xFFF5D0FE))
+                            )
+                        )
                 )
             }
         }

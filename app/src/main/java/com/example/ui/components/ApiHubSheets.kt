@@ -1818,17 +1818,38 @@ internal fun CustomApiEditorDialog(
                         modifier = Modifier.padding(horizontal = 4.dp)
                     )
                 } else if (baseUrl.isNotBlank()) {
-                    Text(
-                        text = endpointInfo.badgeText,
-                        color = when {
-                            endpointInfo.isLocalServer -> Color(0xFF93C5FD)
-                            endpointInfo.isSecureHttps -> Color(0xFF86EFAC)
-                            else -> Color(0xFFFDE047)
-                        },
-                        fontSize = 11.sp,
-                        fontFamily = InterFontFamily,
+                    val normalizedPreview = remember(baseUrl, apiFormat) {
+                        val norm = com.example.util.CustomApiUrlNormalizer.normalizeBaseUrl(baseUrl)
+                        if (norm.length > 8) {
+                            val suffix = if (apiFormat == "anthropic") "/messages" else "/chat/completions"
+                            if (norm.endsWith(suffix, ignoreCase = true)) norm else "$norm$suffix"
+                        } else ""
+                    }
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
                         modifier = Modifier.padding(horizontal = 4.dp)
-                    )
+                    ) {
+                        Text(
+                            text = endpointInfo.badgeText,
+                            color = when {
+                                endpointInfo.isLocalServer -> Color(0xFF93C5FD)
+                                endpointInfo.isSecureHttps -> Color(0xFF86EFAC)
+                                else -> Color(0xFFFDE047)
+                            },
+                            fontSize = 11.sp,
+                            fontFamily = InterFontFamily
+                        )
+                        if (normalizedPreview.isNotBlank()) {
+                            Text(
+                                text = "İstek Adresi: $normalizedPreview",
+                                color = GlobalMorCamColors.MutedLavender,
+                                fontSize = 10.2.sp,
+                                fontFamily = InterFontFamily,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
                 }
 
                 GlobalGlassInputField(

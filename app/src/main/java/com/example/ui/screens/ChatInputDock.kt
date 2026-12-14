@@ -69,6 +69,46 @@ import com.example.ui.theme.LiterarySerifFontFamily
 import androidx.compose.foundation.background
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.local.BotEntity
+import android.Manifest
+import android.content.pm.PackageManager
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Bolt
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.MicOff
+import androidx.compose.material.icons.filled.Stop
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.core.content.ContextCompat
+import com.example.ui.components.MorCamButtonVariant
+import com.example.ui.components.MorCamCapsuleButton
+import com.example.ui.components.MorCamCircleIconButton
+import com.example.ui.components.MorCamDialogShell
+import com.example.ui.components.MorCamGlassCard
+import com.example.ui.components.MorCamGlassTextField
+import com.example.ui.components.MorCamTokens
+import com.example.ui.theme.InterFontFamily
+import com.example.util.ChatInputQuickSyntaxHelper
+import com.example.util.ChatVoiceInputController
+import com.example.util.QuickReplyChipsHelper
+import com.example.util.RoleplayMacroStore
 
 /**
  * Modular 1:1 Mor Cam Bottom Input Dock containing:
@@ -106,12 +146,86 @@ internal fun ChatBottomInputDock(
     onOpenScratchpad: (() -> Unit)? = null,
     onJumpToStart: (() -> Unit)? = null,
     activeGuestBots: List<BotEntity> = emptyList(),
-    onTriggerCrossTalk: (() -> Unit)? = null
+    onTriggerCrossTalk: (() -> Unit)? = null,
+    lastAssistantText: String = ""
 ) {
+    val context = LocalContext.current
     val isMultiBotSceneEnabled by com.example.util.AppFeatureFlags.multiBotScene.collectAsStateWithLifecycle()
     val keyboardController = androidx.compose.ui.platform.LocalSoftwareKeyboardController.current
     val focusManager = androidx.compose.ui.platform.LocalFocusManager.current
+
+    // Cursor-aware TextFieldValue synced with parent inputText draft
+    var textFieldValue by remember {
+        mutableStateOf(TextFieldValue(text = inputText, selection = TextRange(inputText.length)))
+    }
+    LaunchedEffect(inputText) {
+        if (inputText != textFieldValue.text) {
+            textFieldValue = TextFieldValue(text = inputText, selection = TextRange(inputText.length))
+        }
+    }
+    val applyTextFieldValue: (TextFieldValue) -> Unit = { next ->
+        textFieldValue = next
+        if (next.text != inputText) {
+            onInputTextChange(next.text)
+        }
+    }
+
+    // RP Studio collapsible quick-bar, Macros Sheet, opt-in Quick Reply Suggestions, Voice Dictation
+    var showRpStudioBar by remember { mutableStateOf(false) }
+    var showMacrosSheet by remember { mutableStateOf(false) }
+    var showQuickReplyChips by remember { mutableStateOf(false) }
+    val latestInputForVoice by rememberUpdatedState(inputText)
+
+    val voiceController = remember(context) {
+        ChatVoiceInputController(
+            context = context,
+            onFinalTranscript = { spoken ->
+                val cur = latestInputForVoice.trimEnd()
+                val merged = if (cur.isBlank()) spoken else "$cur $spoken"
+                onInputTextChange(merged)
+            },
+            onError = { errMsg ->
+                Toast.makeText(context, errMsg, Toast.LENGTH_SHORT).show()
+            }
+        )
+    }
+    val isVoiceListening by voiceController.isListening.collectAsStateWithLifecycle()
+    val voicePartialText by voiceController.partialText.collectAsStateWithLifecycle()
+    DisposableEffect(voiceController) {
+        onDispose { voiceController.destroy() }
+    }
+
+    val recordAudioPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            voiceController.startListening()
+        } else {
+            Toast.makeText(context, "Sesle yazma için mikrofon izni gerekli.", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    val toggleVoiceDictation: () -> Unit = {
+        if (isVoiceListening) {
+            voiceController.stopListening()
+        } else if (!voiceController.isAvailable) {
+            Toast.makeText(context, "Bu cihazda sesle yazma servisi desteklenmiyor.", Toast.LENGTH_SHORT).show()
+        } else {
+            val hasPerm = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED
+            if (hasPerm) {
+                voiceController.startListening()
+            } else {
+                recordAudioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            }
+        }
+    }
+
     val sendAndDismissKeyboard: (String) -> Unit = { text ->
+        if (isVoiceListening) voiceController.stopListening()
+        showQuickReplyChips = false
         keyboardController?.hide()
         focusManager.clearFocus(force = true)
         onSendMessage(text)
@@ -222,6 +336,148 @@ internal fun ChatBottomInputDock(
                 onEditLastMessage = onEditLastMessage
             )
 
+            // Live Voice Dictation Indicator Banner
+            AnimatedVisibility(
+                visible = isVoiceListening,
+                enter = fadeIn(tween(150)) + expandVertically(tween(150)),
+                exit = fadeOut(tween(120)) + shrinkVertically(tween(120))
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 3.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(Color(0xCC2A104B))
+                        .border(0.9.dp, Color(0xCCF472B6), RoundedCornerShape(14.dp))
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Mic,
+                        contentDescription = "Dinleniyor",
+                        tint = Color(0xFFF472B6),
+                        modifier = Modifier.size(15.dp)
+                    )
+                    Text(
+                        text = voicePartialText.ifBlank { "Dinleniyor... Türkçe konuşabilirsin" },
+                        fontFamily = InterFontFamily,
+                        color = Color(0xFFFDF2F8),
+                        fontSize = 11.5.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Text(
+                        text = "Durdur",
+                        fontFamily = InterFontFamily,
+                        color = Color(0xFFFCA5A5),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(50))
+                            .clickable { voiceController.stopListening() }
+                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                    )
+                }
+            }
+
+            // Opt-in Context-Aware Quick Reply Suggestions Row (QuickReplyChipsHelper)
+            AnimatedVisibility(
+                visible = showQuickReplyChips && !isSending,
+                enter = fadeIn(tween(160)) + expandVertically(tween(160)),
+                exit = fadeOut(tween(130)) + shrinkVertically(tween(130))
+            ) {
+                val suggestions = remember(lastAssistantText) {
+                    QuickReplyChipsHelper.suggestStarters(lastAssistantText)
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 14.dp, vertical = 3.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    suggestions.forEachIndexed { idx, chipText ->
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(50))
+                                .background(Color(0xB8210E3E))
+                                .border(0.85.dp, Color(0xAAC084FC), RoundedCornerShape(50))
+                                .clickable {
+                                    applyTextFieldValue(
+                                        TextFieldValue(text = chipText, selection = TextRange(chipText.length))
+                                    )
+                                    showQuickReplyChips = false
+                                }
+                                .padding(horizontal = 11.dp, vertical = 5.dp)
+                                .testTag("quick_reply_chip_$idx")
+                        ) {
+                            Text(
+                                text = chipText,
+                                fontFamily = LiterarySerifFontFamily,
+                                color = Color(0xFFF3E8FF),
+                                fontSize = 11.5.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Compact Collapsible RP Stüdyo Formatting & Tools Strip (*Eylem*, "Diyalog", (OOC), Makrolar, Hamle Öner, Ses)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 14.dp, vertical = 2.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                RpStudioMiniPill(
+                    label = if (showRpStudioBar) "✦ RP Stüdyo ▾" else "✦ RP Stüdyo",
+                    highlighted = showRpStudioBar,
+                    onClick = { showRpStudioBar = !showRpStudioBar },
+                    modifier = Modifier.testTag("rp_studio_bar_toggle")
+                )
+                if (showRpStudioBar) {
+                    RpStudioMiniPill(
+                        label = "*Eylem*",
+                        onClick = { applyTextFieldValue(ChatInputQuickSyntaxHelper.applyAction(textFieldValue)) },
+                        modifier = Modifier.testTag("rp_syntax_action_btn")
+                    )
+                    RpStudioMiniPill(
+                        label = "\"Diyalog\"",
+                        onClick = { applyTextFieldValue(ChatInputQuickSyntaxHelper.applyDialogue(textFieldValue)) },
+                        modifier = Modifier.testTag("rp_syntax_dialogue_btn")
+                    )
+                    RpStudioMiniPill(
+                        label = "(OOC)",
+                        onClick = { applyTextFieldValue(ChatInputQuickSyntaxHelper.applyOoc(textFieldValue)) },
+                        modifier = Modifier.testTag("rp_syntax_ooc_btn")
+                    )
+                    RpStudioMiniPill(
+                        label = "⚡ Makrolar",
+                        onClick = { showMacrosSheet = true },
+                        modifier = Modifier.testTag("rp_macros_sheet_btn")
+                    )
+                    RpStudioMiniPill(
+                        label = "✨ Hamle Öner",
+                        highlighted = showQuickReplyChips,
+                        onClick = { showQuickReplyChips = !showQuickReplyChips },
+                        modifier = Modifier.testTag("rp_quick_reply_toggle_btn")
+                    )
+                }
+                RpStudioMiniPill(
+                    label = if (isVoiceListening) "⏹ Dinliyor" else "🎙️ Sesle Yaz",
+                    highlighted = isVoiceListening,
+                    onClick = toggleVoiceDictation,
+                    modifier = Modifier.testTag("rp_voice_input_btn")
+                )
+            }
+
             BoxWithConstraints(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -268,7 +524,7 @@ internal fun ChatBottomInputDock(
                         .size(width = barW * (402f / 841f), height = barH * (86f / 138f)),
                     contentAlignment = Alignment.CenterStart
                 ) {
-                    if (inputText.isEmpty()) {
+                    if (textFieldValue.text.isEmpty()) {
                         Text(
                             text = "Bir mesaj yazın...",
                             color = Color(0xFFE9D5FF).copy(alpha = 0.85f),
@@ -277,8 +533,8 @@ internal fun ChatBottomInputDock(
                         )
                     }
                     BasicTextField(
-                        value = inputText,
-                        onValueChange = onInputTextChange,
+                        value = textFieldValue,
+                        onValueChange = applyTextFieldValue,
                         textStyle = TextStyle(
                             color = Color.White,
                             fontSize = 15.5.sp,
@@ -374,6 +630,214 @@ internal fun ChatBottomInputDock(
                             maxRadius = 30.dp,
                             modifier = Modifier.fillMaxSize()
                         )
+                    }
+                }
+            }
+        }
+    }
+
+    if (showMacrosSheet) {
+        RoleplayMacrosSheet(
+            onDismiss = { showMacrosSheet = false },
+            onInsertMacro = { macroText ->
+                val cur = textFieldValue.text.trimEnd()
+                val merged = if (cur.isBlank()) macroText else "$cur $macroText"
+                applyTextFieldValue(TextFieldValue(text = merged, selection = TextRange(merged.length)))
+                showMacrosSheet = false
+            }
+        )
+    }
+}
+
+@Composable
+private fun RpStudioMiniPill(
+    label: String,
+    highlighted: Boolean = false,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(50))
+            .background(if (highlighted) Color(0xAA4C1D95) else Color(0x8816072C))
+            .border(
+                BorderStroke(0.85.dp, if (highlighted) Color(0xE0E9D5FF) else Color(0x77C084FC)),
+                RoundedCornerShape(50)
+            )
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 4.5.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = label,
+            fontFamily = InterFontFamily,
+            color = if (highlighted) Color(0xFFFAF5FF) else Color(0xFFE9D5FF),
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            softWrap = false
+        )
+    }
+}
+
+@Composable
+private fun RoleplayMacrosSheet(
+    onDismiss: () -> Unit,
+    onInsertMacro: (String) -> Unit
+) {
+    val context = LocalContext.current
+    var macros by remember { mutableStateOf(RoleplayMacroStore.loadMacros(context)) }
+    var editingMacro by remember { mutableStateOf<RoleplayMacroStore.Macro?>(null) }
+    var newLabel by remember { mutableStateOf("") }
+    var newText by remember { mutableStateOf("") }
+
+    MorCamDialogShell(
+        onDismissRequest = onDismiss,
+        title = "RP Makro & Yönetmen Kısayolları",
+        subtitle = "Sık kullandığın OOC komutlarını veya sahne eylemlerini tek dokunuşla ekle",
+        icon = Icons.Default.Bolt,
+        maxWidthFraction = 0.94f
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = 520.dp)
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            MorCamGlassCard(cornerRadius = 16.dp, highlighted = true) {
+                Text(
+                    text = if (editingMacro != null) "MAKROYU DÜZENLE" else "YENİ MAKRO EKLE",
+                    fontFamily = InterFontFamily,
+                    color = MorCamTokens.LavenderLight,
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    letterSpacing = 0.7.sp
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                MorCamGlassTextField(
+                    value = newLabel,
+                    onValueChange = { newLabel = it },
+                    placeholder = "Kısayol adı (Örn: Gerilimi Artır)",
+                    singleLine = true,
+                    minHeight = 44.dp
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                MorCamGlassTextField(
+                    value = newText,
+                    onValueChange = { newText = it },
+                    placeholder = "Eklenecek metin veya (OOC: ...) yönergesi...",
+                    singleLine = false,
+                    minHeight = 68.dp
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (editingMacro != null) {
+                        MorCamCapsuleButton(
+                            text = "Vazgeç",
+                            onClick = {
+                                editingMacro = null
+                                newLabel = ""
+                                newText = ""
+                            },
+                            variant = MorCamButtonVariant.Secondary,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                    MorCamCapsuleButton(
+                        text = if (editingMacro != null) "Güncelle" else "Makro Kaydet",
+                        onClick = {
+                            if (newLabel.isNotBlank() && newText.isNotBlank()) {
+                                val target = editingMacro
+                                macros = if (target != null) {
+                                    RoleplayMacroStore.updateMacro(context, target.id, newLabel, newText)
+                                } else {
+                                    RoleplayMacroStore.addMacro(context, newLabel, newText)
+                                }
+                                editingMacro = null
+                                newLabel = ""
+                                newText = ""
+                            }
+                        },
+                        enabled = newLabel.isNotBlank() && newText.isNotBlank(),
+                        variant = MorCamButtonVariant.Primary,
+                        icon = Icons.Default.Add,
+                        modifier = Modifier.weight(1.2f)
+                    )
+                }
+            }
+
+            if (macros.isEmpty()) {
+                Text(
+                    text = "Henüz kayıtlı makro yok. Yukarıdan kendi sık kullandığın RP komutlarını ekleyebilirsin.",
+                    fontFamily = InterFontFamily,
+                    color = MorCamTokens.LavenderMuted,
+                    fontSize = 12.sp
+                )
+            } else {
+                macros.forEach { macro ->
+                    MorCamGlassCard(
+                        cornerRadius = 14.dp,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onInsertMacro(macro.text) }
+                            .testTag("rp_macro_item_${macro.id}")
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = macro.label,
+                                    fontFamily = LiterarySerifFontFamily,
+                                    color = MorCamTokens.SilverLavenderBright,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = macro.text,
+                                    fontFamily = InterFontFamily,
+                                    color = MorCamTokens.LavenderLight,
+                                    fontSize = 11.5.sp,
+                                    lineHeight = 15.5.sp,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(6.dp))
+                            MorCamCircleIconButton(
+                                icon = Icons.Default.Edit,
+                                contentDescription = "Düzenle",
+                                onClick = {
+                                    editingMacro = macro
+                                    newLabel = macro.label
+                                    newText = macro.text
+                                },
+                                size = 34.dp
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            MorCamCircleIconButton(
+                                icon = Icons.Default.Delete,
+                                contentDescription = "Sil",
+                                onClick = {
+                                    macros = RoleplayMacroStore.removeMacro(context, macro.id)
+                                    if (editingMacro?.id == macro.id) {
+                                        editingMacro = null
+                                        newLabel = ""
+                                        newText = ""
+                                    }
+                                },
+                                isDestructive = true,
+                                size = 34.dp
+                            )
+                        }
                     }
                 }
             }

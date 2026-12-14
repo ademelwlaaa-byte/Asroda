@@ -26,7 +26,9 @@ data class ModelResponseResult(
     val toolCalls: List<ParsedMemoryToolCall> = emptyList(),
     val promptTokens: Long = 0L,
     val candidateTokens: Long = 0L,
-    val usedProvider: String = ""
+    val usedProvider: String = "",
+    val finishReason: String = "",
+    val isIncomplete: Boolean = false
 )
 
 object MemoryToolRegistry {

@@ -1145,7 +1145,7 @@ fun SensitiveTriggersAndReappraisalsCardContent(
                             lineHeight = 15.5.sp
                         )
                         Text(
-                            text = "Açık yara #${reapp.id} • Doğal olgunlaşma bekleniyor",
+                            text = "Açık içsel kırgınlık • Doğal olgunlaşma bekleniyor",
                             fontFamily = InterFontFamily,
                             color = MorCamTokens.LavenderMuted,
                             fontSize = 10.sp

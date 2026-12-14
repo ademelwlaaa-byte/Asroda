@@ -74,6 +74,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
+import androidx.compose.material.icons.automirrored.filled.MenuBook
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ChevronRight
@@ -95,6 +96,8 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -286,6 +289,7 @@ fun BotSettingsModal(
     var emotionStudioInitialChar by remember { mutableStateOf("main") }
     var showSystemPromptSheet by remember { mutableStateOf(false) }
     var showExportDialog by remember { mutableStateOf(false) }
+    var showNovelExportDialog by remember { mutableStateOf(false) }
     var showReanalyzeBaselineConfirm by remember { mutableStateOf(false) }
     var isReanalyzingBaseline by remember { mutableStateOf(false) }
     val isRecalibratingTimeline by viewModel.isRecalibratingTimeline.collectAsStateWithLifecycle()
@@ -303,8 +307,12 @@ fun BotSettingsModal(
 
     val activeFactsFlow = remember(bot.id) { viewModel.getActiveFactsFlow(bot.id) }
     val activeFacts by activeFactsFlow.collectAsStateWithLifecycle(initialValue = emptyList())
+    val visibleVaultFactsCount = remember(activeFacts) {
+        activeFacts.count { com.example.data.repository.MemoryEngine.isVisibleInNeuralVault(it) }
+    }
     val activeEventsFlow = remember(bot.id) { viewModel.getActiveEventsFlow(bot.id) }
     val activeEvents by activeEventsFlow.collectAsStateWithLifecycle(initialValue = emptyList())
+    var editingLivingEvent by remember { mutableStateOf<com.example.data.local.MemoryEventEntity?>(null) }
     val linkedLorebookIdsFlow = remember(bot.id) { viewModel.getLinkedLorebookIdsFlow(bot.id) }
     val linkedLorebookIds by linkedLorebookIdsFlow.collectAsStateWithLifecycle(initialValue = emptyList())
 
@@ -1462,7 +1470,7 @@ fun BotSettingsModal(
                                         val existingEm = emotionLookup[charName.lowercase(java.util.Locale.forLanguageTag("tr-TR"))]
                                         val parsed = existingEm?.let { EmotionState.fromJson(it.emotionState) }
                                         val badgeLabel = if (parsed != null) {
-                                            "${parsed.getMoodEmoji()} $charName %${parsed.affection}"
+                                            "${parsed.getMoodEmoji()} $charName · Bağ ${parsed.affection}"
                                         } else {
                                             "✦ $charName"
                                         }
@@ -1482,7 +1490,7 @@ fun BotSettingsModal(
 
                             // Open Full Emotion Studio
                             MorCamChoicePill(
-                                label = "✦ Gelişmiş Duygu & Yan Karakter Stüdyosunu Aç (${sideStudioChars.size + 1} Karakter) ›",
+                                label = "✦ Duygu & Kadro Stüdyosu (${sideStudioChars.size + 1} Karakter) ›",
                                 isSelected = true,
                                 onClick = {
                                     emotionStudioInitialChar = "main"
@@ -1577,7 +1585,48 @@ fun BotSettingsModal(
                                     )
                                 }
                                 2 -> {
+                                    var savedPersonas by remember { mutableStateOf(com.example.util.UserPersonaStore.loadPersonas(context)) }
+                                    var showPersonaManagerInBot by remember { mutableStateOf(false) }
                                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(
+                                                text = "✦ Hızlı Persona Değiştir",
+                                                fontFamily = LiterarySerifFontFamily,
+                                                color = Color(0xFFE9D5FF),
+                                                fontSize = 12.sp
+                                            )
+                                            MorCamChoicePill(
+                                                label = "Personaları Yönet",
+                                                isSelected = false,
+                                                onClick = { showPersonaManagerInBot = true },
+                                                modifier = Modifier.testTag("bot_settings_manage_personas_btn")
+                                            )
+                                        }
+                                        if (savedPersonas.isNotEmpty()) {
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .horizontalScroll(rememberScrollState()),
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                            ) {
+                                                savedPersonas.forEach { persona ->
+                                                    val isCurrent = userCharName.trim().equals(persona.name, ignoreCase = true)
+                                                    MorCamChoicePill(
+                                                        label = if (persona.isDefault) "★ ${persona.name}" else persona.name,
+                                                        isSelected = isCurrent,
+                                                        onClick = {
+                                                            userCharName = persona.name
+                                                            userCharDesc = com.example.util.UserPersonaStore.buildCombinedDescription(persona)
+                                                            Toast.makeText(context, "${persona.name} uygulandı", Toast.LENGTH_SHORT).show()
+                                                        }
+                                                    )
+                                                }
+                                            }
+                                        }
                                         MorCamGlassTextField(
                                             value = userCharName,
                                             onValueChange = { userCharName = it },
@@ -1592,6 +1641,33 @@ fun BotSettingsModal(
                                             placeholder = "Karakterle olan bağın, dış görünüşün ve hikayendeki yerin...",
                                             minLines = 4,
                                             maxLines = 7
+                                        )
+                                        if (userCharName.isNotBlank()) {
+                                            MorCamChoicePill(
+                                                label = "✦ Bu Kimliği Personalara Kaydet",
+                                                isSelected = false,
+                                                onClick = {
+                                                    savedPersonas = com.example.util.UserPersonaStore.savePersona(
+                                                        context = context,
+                                                        name = userCharName,
+                                                        description = userCharDesc
+                                                    )
+                                                    Toast.makeText(context, "Persona kaydedildi ✨", Toast.LENGTH_SHORT).show()
+                                                },
+                                                modifier = Modifier.fillMaxWidth()
+                                            )
+                                        }
+                                    }
+                                    if (showPersonaManagerInBot) {
+                                        UserPersonaManagerModal(
+                                            onDismiss = {
+                                                savedPersonas = com.example.util.UserPersonaStore.loadPersonas(context)
+                                                showPersonaManagerInBot = false
+                                            },
+                                            onApplyPersona = { chosen ->
+                                                userCharName = chosen.name
+                                                userCharDesc = com.example.util.UserPersonaStore.buildCombinedDescription(chosen)
+                                            }
                                         )
                                     }
                                 }
@@ -1818,7 +1894,7 @@ fun BotSettingsModal(
                                 }
                                 else -> {
                                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        if (activeFacts.isNotEmpty()) {
+                                        if (visibleVaultFactsCount > 0) {
                                             Box(
                                                 modifier = Modifier
                                                     .fillMaxWidth()
@@ -1829,7 +1905,7 @@ fun BotSettingsModal(
                                                     .padding(horizontal = 10.dp, vertical = 7.dp)
                                             ) {
                                                 Text(
-                                                    text = "✦ Neural Vault'ta ${activeFacts.size} otomatik bilgi kayıtlı • Görmek için dokun ›",
+                                                    text = "✦ Neural Vault'ta $visibleVaultFactsCount otomatik bilgi kayıtlı • Görmek için dokun ›",
                                                     fontFamily = InterFontFamily,
                                                     color = Color(0xFFE9D5FF),
                                                     fontSize = 11.2.sp,
@@ -1848,14 +1924,17 @@ fun BotSettingsModal(
                                                 lineHeight = 17.sp
                                             )
                                         } else {
-                                            activeEvents.take(8).forEach { ev ->
+                                            activeEvents.take(10).forEach { ev ->
                                                 val living = com.example.data.repository.LivingMemoryCodec.parse(ev.description, ev.importanceScore)
+                                                var isExpanded by remember(ev.id) { mutableStateOf(false) }
+                                                val isLongNarrative = living.narrative.length > 180 || living.narrative.count { it == '\n' } >= 3
                                                 Column(
                                                     modifier = Modifier
                                                         .fillMaxWidth()
                                                         .clip(RoundedCornerShape(12.dp))
                                                         .background(Color(0x281A0B36))
                                                         .border(0.85.dp, Color(0x66A855F7), RoundedCornerShape(12.dp))
+                                                        .animateContentSize()
                                                         .padding(horizontal = 11.dp, vertical = 9.dp),
                                                     verticalArrangement = Arrangement.spacedBy(5.dp)
                                                 ) {
@@ -1866,18 +1945,24 @@ fun BotSettingsModal(
                                                             verticalAlignment = Alignment.CenterVertically
                                                         ) {
                                                             Text(
-                                                                text = "✦ ${living.povCharacter}'ın Gözünden",
+                                                                text = "✦ ${com.example.data.repository.MemoryEngine.formatTurkishGenitive(living.povCharacter)} Gözünden",
                                                                 fontFamily = InterFontFamily,
                                                                 color = Color(0xFFD8B4FE),
                                                                 fontSize = 10.5.sp,
-                                                                fontWeight = FontWeight.SemiBold
+                                                                fontWeight = FontWeight.SemiBold,
+                                                                maxLines = 1,
+                                                                overflow = TextOverflow.Ellipsis,
+                                                                modifier = Modifier.weight(1f)
                                                             )
+                                                            Spacer(modifier = Modifier.width(6.dp))
                                                             Text(
                                                                 text = "★ ${living.salience}/10" + if (living.emotionTag.isNotBlank()) " • ${living.emotionTag}" else "",
                                                                 fontFamily = InterFontFamily,
                                                                 color = Color(0xFFFDE68A),
                                                                 fontSize = 10.sp,
-                                                                fontWeight = FontWeight.Medium
+                                                                fontWeight = FontWeight.Medium,
+                                                                maxLines = 1,
+                                                                softWrap = false
                                                             )
                                                         }
                                                         if (living.title.isNotBlank()) {
@@ -1895,9 +1980,11 @@ fun BotSettingsModal(
                                                         fontFamily = LiterarySerifFontFamily,
                                                         color = Color(0xFFEDE9FE),
                                                         fontSize = 11.8.sp,
-                                                        lineHeight = 16.5.sp
+                                                        lineHeight = 16.5.sp,
+                                                        maxLines = if (isExpanded) Int.MAX_VALUE else 4,
+                                                        overflow = TextOverflow.Ellipsis
                                                     )
-                                                    if (living.innerThought.isNotBlank()) {
+                                                    if (living.innerThought.isNotBlank() && (isExpanded || !isLongNarrative)) {
                                                         Box(
                                                             modifier = Modifier
                                                                 .fillMaxWidth()
@@ -1913,6 +2000,47 @@ fun BotSettingsModal(
                                                                 color = Color(0xFFE9D5FF),
                                                                 fontSize = 11.2.sp,
                                                                 lineHeight = 15.5.sp
+                                                            )
+                                                        }
+                                                    }
+                                                    Row(
+                                                        modifier = Modifier.fillMaxWidth(),
+                                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                                        verticalAlignment = Alignment.CenterVertically
+                                                    ) {
+                                                        if (isLongNarrative) {
+                                                            Text(
+                                                                text = if (isExpanded) "Küçült" else "Devamını Oku",
+                                                                fontFamily = InterFontFamily,
+                                                                color = Color(0xFFD8B4FE),
+                                                                fontSize = 11.sp,
+                                                                fontWeight = FontWeight.SemiBold,
+                                                                modifier = Modifier
+                                                                    .clip(RoundedCornerShape(8.dp))
+                                                                    .clickable { isExpanded = !isExpanded }
+                                                                    .padding(horizontal = 6.dp, vertical = 4.dp)
+                                                            )
+                                                        } else {
+                                                            Spacer(modifier = Modifier.width(1.dp))
+                                                        }
+                                                        Row(
+                                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                            verticalAlignment = Alignment.CenterVertically
+                                                        ) {
+                                                            MorCamCircleIconButton(
+                                                                icon = Icons.Default.Edit,
+                                                                contentDescription = "Anıyı Düzenle",
+                                                                onClick = { editingLivingEvent = ev },
+                                                                size = 32.dp,
+                                                                modifier = Modifier.testTag("edit_living_event_${ev.id}")
+                                                            )
+                                                            MorCamCircleIconButton(
+                                                                icon = Icons.Default.Delete,
+                                                                contentDescription = "Anıyı Sil",
+                                                                onClick = { viewModel.deleteMemoryEvent(ev.id) },
+                                                                size = 32.dp,
+                                                                isDestructive = true,
+                                                                modifier = Modifier.testTag("delete_living_event_${ev.id}")
                                                             )
                                                         }
                                                     }
@@ -1941,7 +2069,7 @@ fun BotSettingsModal(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 MorCamBottomQuickCard(
-                    title = "Sistem Prompt",
+                    title = "Prompt",
                     subtitle = "Canlı yönerge",
                     icon = Icons.Default.AutoAwesome,
                     rootSize = rootSize,
@@ -1950,8 +2078,8 @@ fun BotSettingsModal(
                     modifier = Modifier.weight(1f)
                 )
                 MorCamBottomQuickCard(
-                    title = "Yedek & Klon",
-                    subtitle = "Dışa aktar",
+                    title = "Yedekle",
+                    subtitle = "Klon & aktar",
                     icon = Icons.Default.Share,
                     rootSize = rootSize,
                     blurredBitmap = blurredBgBitmap,
@@ -1959,8 +2087,8 @@ fun BotSettingsModal(
                     modifier = Modifier.weight(1f)
                 )
                 MorCamBottomQuickCard(
-                    title = "Sıfırla & Sil",
-                    subtitle = "Sahneyi yenile",
+                    title = "Sıfırla",
+                    subtitle = "Sahneyi temizle",
                     icon = Icons.Default.Refresh,
                     rootSize = rootSize,
                     blurredBitmap = blurredBgBitmap,
@@ -2150,12 +2278,22 @@ fun BotSettingsModal(
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 MorCamOptionRow(
                     title = "Sohbet Geçmişini Dışa Aktar",
-                    subtitle = ".txt veya .json formatında kaydet ve paylaş",
+                    subtitle = ".txt, .md veya .json formatında kaydet ve paylaş",
                     icon = Icons.Default.Share,
                     selected = true,
                     onClick = {
                         showBackupAndCloneSheet = false
                         showExportDialog = true
+                    }
+                )
+                MorCamOptionRow(
+                    title = "Hikâyeyi Roman Olarak Dışa Aktar",
+                    subtitle = "Bölüm başlıklı, OOC'suz edebi .md veya .txt roman dosyası",
+                    icon = Icons.AutoMirrored.Filled.MenuBook,
+                    selected = false,
+                    onClick = {
+                        showBackupAndCloneSheet = false
+                        showNovelExportDialog = true
                     }
                 )
                 if (onCloneBot != null) {
@@ -2179,6 +2317,84 @@ fun BotSettingsModal(
                     variant = MorCamButtonVariant.Secondary,
                     modifier = Modifier.fillMaxWidth()
                 )
+            }
+        }
+    }
+
+    if (editingLivingEvent != null) {
+        val event = editingLivingEvent!!
+        val parsed = remember(event) {
+            com.example.data.repository.LivingMemoryCodec.parse(event.description, event.importanceScore)
+        }
+        var editPov by remember(event) { mutableStateOf(parsed.povCharacter.ifBlank { bot.aiName.ifBlank { "Karakter" } }) }
+        var editTitle by remember(event) { mutableStateOf(parsed.title.ifBlank { "Unutulmaz An" }) }
+        var editNarrative by remember(event) { mutableStateOf(parsed.narrative) }
+        var editInner by remember(event) { mutableStateOf(parsed.innerThought) }
+
+        MorCamDialogShell(
+            onDismissRequest = { editingLivingEvent = null },
+            title = "Yaşanan Anıyı Düzenle",
+            subtitle = "Anlatıcı bakış açısını, anıyı ve iç sesi güncelle",
+            icon = Icons.Default.Edit
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                com.example.ui.components.MorCamGlassTextField(
+                    value = editPov,
+                    onValueChange = { editPov = it },
+                    placeholder = "Anlatıcı Karakter (POV)"
+                )
+                com.example.ui.components.MorCamGlassTextField(
+                    value = editTitle,
+                    onValueChange = { editTitle = it },
+                    placeholder = "Anı Başlığı"
+                )
+                com.example.ui.components.MorCamGlassTextField(
+                    value = editNarrative,
+                    onValueChange = { editNarrative = it },
+                    placeholder = "Anı metni...",
+                    singleLine = false,
+                    minHeight = 82.dp
+                )
+                com.example.ui.components.MorCamGlassTextField(
+                    value = editInner,
+                    onValueChange = { editInner = it },
+                    placeholder = "Söylenmemiş iç düşünce...",
+                    singleLine = false,
+                    minHeight = 62.dp
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    MorCamCapsuleButton(
+                        text = "İptal",
+                        onClick = { editingLivingEvent = null },
+                        variant = MorCamButtonVariant.Secondary,
+                        modifier = Modifier.weight(1f)
+                    )
+                    MorCamCapsuleButton(
+                        text = "Kaydet",
+                        onClick = {
+                            val newEncoded = com.example.data.repository.LivingMemoryCodec.encode(
+                                povCharacter = editPov.trim(),
+                                title = editTitle.trim(),
+                                emotionTag = parsed.emotionTag.ifBlank { "Derin Etki" },
+                                salience = parsed.salience.coerceIn(7, 10),
+                                narrative = editNarrative.trim(),
+                                innerThought = editInner.trim()
+                            )
+                            viewModel.updateMemoryEvent(
+                                event.copy(
+                                    description = newEncoded,
+                                    timestamp = System.currentTimeMillis()
+                                )
+                            )
+                            editingLivingEvent = null
+                        },
+                        variant = MorCamButtonVariant.Primary,
+                        modifier = Modifier.weight(1.1f)
+                    )
+                }
             }
         }
     }
@@ -2617,10 +2833,153 @@ fun BotSettingsModal(
         }
     }
 
+    // 6. Story Novel Export Dialog (.md / .txt by Story Day + optional OOC strip)
+    if (showNovelExportDialog) {
+        var novelFormat by remember { mutableStateOf(com.example.util.StoryNovelExporter.NovelFormat.MARKDOWN) }
+        var stripOoc by remember { mutableStateOf(true) }
+
+        val novelSaveLauncher = rememberLauncherForActivityResult(
+            contract = ActivityResultContracts.CreateDocument(novelFormat.mimeType)
+        ) { uri ->
+            uri?.let { targetUri ->
+                val ok = com.example.util.StoryNovelExporter.exportToUri(
+                    context = context,
+                    uri = targetUri,
+                    bot = bot,
+                    messages = activeMessages,
+                    format = novelFormat,
+                    stripOoc = stripOoc
+                )
+                Toast.makeText(
+                    context,
+                    if (ok) "Roman dosyası kaydedildi" else "Roman dosyası kaydedilemedi",
+                    Toast.LENGTH_SHORT
+                ).show()
+                if (ok) showNovelExportDialog = false
+            }
+        }
+
+        MorCamDialogShell(
+            onDismissRequest = { showNovelExportDialog = false },
+            title = "Hikâyeyi Roman Olarak Dışa Aktar",
+            subtitle = "Sahneler günlere göre bölümlendirilir",
+            icon = Icons.AutoMirrored.Filled.MenuBook
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(
+                    text = "Roman Formatı",
+                    color = MorCamTokens.LavenderSoft,
+                    fontSize = 12.sp,
+                    fontFamily = LiterarySerifFontFamily,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    com.example.util.StoryNovelExporter.NovelFormat.entries.forEach { fmt ->
+                        MorCamChipPill(
+                            label = fmt.label,
+                            selected = novelFormat == fmt,
+                            onClick = { novelFormat = fmt },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(Color(0x45180A30))
+                        .border(0.8.dp, Color(0x55B794F4), RoundedCornerShape(14.dp))
+                        .clickable { stripOoc = !stripOoc }
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "OOC Notlarını Temizle",
+                            color = Color.White,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = "(OOC: ...) ve yönetmen notlarını roman metninden çıkarır",
+                            color = MorCamTokens.LavenderMuted,
+                            fontSize = 10.5.sp
+                        )
+                    }
+                    Switch(
+                        checked = stripOoc,
+                        onCheckedChange = { stripOoc = it },
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = Color.White,
+                            checkedTrackColor = Color(0xFF9333EA)
+                        )
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    MorCamCapsuleButton(
+                        text = "Kopyala",
+                        onClick = {
+                            val novelText = com.example.util.StoryNovelExporter.buildNovelDocument(
+                                bot = bot,
+                                messages = activeMessages,
+                                format = novelFormat,
+                                stripOoc = stripOoc
+                            )
+                            clipboardManager.setText(AnnotatedString(novelText))
+                            Toast.makeText(context, "Roman metni panoya kopyalandı", Toast.LENGTH_SHORT).show()
+                            showNovelExportDialog = false
+                        },
+                        variant = MorCamButtonVariant.Secondary,
+                        modifier = Modifier.weight(1f).testTag("novel_export_copy_btn")
+                    )
+                    MorCamCapsuleButton(
+                        text = "Kaydet",
+                        onClick = {
+                            novelSaveLauncher.launch(
+                                com.example.util.StoryNovelExporter.suggestedFileName(bot, novelFormat)
+                            )
+                        },
+                        variant = MorCamButtonVariant.Secondary,
+                        modifier = Modifier.weight(1f).testTag("novel_export_save_btn")
+                    )
+                    MorCamCapsuleButton(
+                        text = "Paylaş",
+                        onClick = {
+                            try {
+                                com.example.util.StoryNovelExporter.shareNovel(
+                                    context = context,
+                                    bot = bot,
+                                    messages = activeMessages,
+                                    format = novelFormat,
+                                    stripOoc = stripOoc
+                                )
+                                showNovelExportDialog = false
+                            } catch (_: Exception) {
+                                Toast.makeText(context, "Roman dosyası paylaşılamadı.", Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                        variant = MorCamButtonVariant.Primary,
+                        icon = Icons.Default.Share,
+                        modifier = Modifier.weight(1.1f).testTag("novel_export_share_btn")
+                    )
+                }
+            }
+        }
+    }
+
     val hasOpenSubModal = showBackupAndCloneSheet || showResetAndDeleteSheet ||
         confirmResetChat || confirmDeleteBot || deleteConfirmCast != null ||
         showReanalyzeBaselineConfirm || showNeuralVault || showEmotionControlModal ||
-        showLorebookModal || showSystemPromptSheet || showExportDialog
+        showLorebookModal || showSystemPromptSheet || showExportDialog || showNovelExportDialog
     BackHandler(enabled = !hasOpenSubModal) {
         onDismiss()
     }

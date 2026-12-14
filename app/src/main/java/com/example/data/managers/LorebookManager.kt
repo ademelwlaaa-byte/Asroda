@@ -88,42 +88,58 @@ class LorebookManager(
 
         fun parseKeywords(raw: String): List<String> = parsePositiveAndNegativeKeywords(raw).first
 
+        private fun matchesSingleWord(word: String, kwWord: String): Boolean {
+            if (word.isEmpty() || kwWord.isEmpty()) return false
+            if (word == kwWord || word.startsWith("$kwWord'")) return true
+            // Strict exact-word guard for very short stems (< 3 chars) to prevent "ay" -> "ayna" false positives
+            if (kwWord.length < 3) return false
+            val softenedRoot = when {
+                kwWord.length >= 3 && kwWord.endsWith('p') -> kwWord.dropLast(1) + "b"
+                kwWord.length >= 3 && kwWord.endsWith('ç') -> kwWord.dropLast(1) + "c"
+                kwWord.length >= 3 && kwWord.endsWith('t') -> kwWord.dropLast(1) + "d"
+                kwWord.length >= 4 && kwWord.endsWith('k') -> kwWord.dropLast(1) + "ğ"
+                else -> null
+            }
+            if (kwWord.length == 3) {
+                return (softenedRoot != null && word.startsWith(softenedRoot) && word.length <= softenedRoot.length + 5)
+            }
+            if (word.startsWith(kwWord)) return true
+            if (softenedRoot != null && word.startsWith(softenedRoot)) return true
+            if (kwWord.length >= 6 && word.startsWith(kwWord.dropLast(1))) return true
+            val kwStem = com.example.data.repository.TurkishTextAnalyzer.stemToken(kwWord)
+            return kwStem.length >= 4 && com.example.data.repository.TurkishTextAnalyzer.stemToken(word) == kwStem
+        }
+
         /**
-         * Türkçe ek + ünsüz yumuşaması (p->b, ç->c, t->d, k->ğ) + kök uyumlu eşleştirme:
-         * - Çok kelimeli ifadelerde tam alt-dize eşleşmesi.
-         * - Tek kelimelerde kelime başı, yumuşamış kök ("kitap" -> "kitabı", "kılıç" -> "kılıcını",
-         *   "yüzük" -> "yüzüğünü", "kalp" -> "kalbini") ve Türkçe gövde eşleşmesi;
-         *   kısa köklerde (<=3 harf) tam kelime / apostrof / ünsüz yumuşaması ile yanlış pozitif önlenir.
+         * Türkçe ek + ünsüz yumuşaması (p->b, ç->c, t->d, k->ğ) + kök uyumlu tek & çok kelimeli eşleştirme:
+         * - Çok kelimeli ifadelerde ("karanlık kule", "gümüş kılıç") ardışık kelime penceresinde her
+         *   kelime Türkçe ek/yumuşama duyarlı eşleşir ("karanlık kulede", "gümüş kılıcını").
+         * - Kısa köklerde (<3 harf) yalnızca tam kelime / apostrof ile yanlış pozitif önlenir.
          */
         fun matchesKeyword(normalizedText: String, normalizedKeyword: String): Boolean {
             if (normalizedText.isBlank() || normalizedKeyword.isBlank()) return false
+            val textWords = normalizedText.split(' ').filter { it.isNotEmpty() }
+            if (textWords.isEmpty()) return false
+
             if (normalizedKeyword.contains(' ')) {
-                return normalizedText.contains(normalizedKeyword)
-            }
-            val softenedRoot = when {
-                normalizedKeyword.length >= 3 && normalizedKeyword.endsWith('p') -> normalizedKeyword.dropLast(1) + "b"
-                normalizedKeyword.length >= 3 && normalizedKeyword.endsWith('ç') -> normalizedKeyword.dropLast(1) + "c"
-                normalizedKeyword.length >= 3 && normalizedKeyword.endsWith('t') -> normalizedKeyword.dropLast(1) + "d"
-                normalizedKeyword.length >= 4 && normalizedKeyword.endsWith('k') -> normalizedKeyword.dropLast(1) + "ğ"
-                else -> null
-            }
-            val words = normalizedText.split(' ')
-            return if (normalizedKeyword.length <= 3) {
-                words.any { w ->
-                    w == normalizedKeyword ||
-                        w.startsWith("$normalizedKeyword'") ||
-                        (softenedRoot != null && w.startsWith(softenedRoot) && w.length <= softenedRoot.length + 5)
+                if (normalizedText.contains(normalizedKeyword)) return true
+                val kwWords = normalizedKeyword.split(' ').filter { it.isNotEmpty() }
+                if (kwWords.isEmpty() || kwWords.size > textWords.size) return false
+                val maxStart = textWords.size - kwWords.size
+                for (start in 0..maxStart) {
+                    var allMatched = true
+                    for (offset in kwWords.indices) {
+                        if (!matchesSingleWord(textWords[start + offset], kwWords[offset])) {
+                            allMatched = false
+                            break
+                        }
+                    }
+                    if (allMatched) return true
                 }
-            } else {
-                val kwStem = com.example.data.repository.TurkishTextAnalyzer.stemToken(normalizedKeyword)
-                words.any { w ->
-                    w == normalizedKeyword ||
-                        w.startsWith(normalizedKeyword) ||
-                        (softenedRoot != null && w.startsWith(softenedRoot)) ||
-                        (normalizedKeyword.length >= 6 && w.startsWith(normalizedKeyword.dropLast(1))) ||
-                        (kwStem.length >= 4 && com.example.data.repository.TurkishTextAnalyzer.stemToken(w) == kwStem)
-                }
+                return false
             }
+
+            return textWords.any { w -> matchesSingleWord(w, normalizedKeyword) }
         }
 
         /**

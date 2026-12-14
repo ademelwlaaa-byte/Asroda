@@ -592,6 +592,9 @@ object CastDetectorEngine {
         "çocuk", "cocuk", "yaşlı adam", "yasli adam", "genç kız", "genc kiz", "sekreter",
         "yabancı", "yabanci", "zorba", "zorba çocuk", "öğrenci", "ogrenci", "güvenlik",
         "güvenlik görevlisi", "kapıcı", "resepsiyonist", "tezgahtar", "kurye", "barmen",
+        "gardiyan", "maskeli saldırgan", "saldırgan", "konsey üyesi", "konsey uyesi",
+        "ses", "gölge", "golge", "figür", "figur", "siluet", "kalabalık", "kalabalik",
+        "nevermore", "ana malikane", "malikane", "üçüncü form", "ucuncu form", "kırmızı gözler", "kirmizi gozler",
         "sürücü", "driver", "waiter", "guard", "stranger", "customer", "man", "woman", "boy", "girl"
     )
 
@@ -724,7 +727,7 @@ object CastDetectorEngine {
 
         val clamped = score.coerceIn(0, 100)
         val decision = when {
-            clamped >= 55 -> CastDecision.PROMOTE
+            clamped >= 65 -> CastDecision.PROMOTE
             clamped >= 35 -> CastDecision.BUFFER_PENDING
             else -> CastDecision.REJECT
         }
@@ -1036,16 +1039,25 @@ object CastDetectorEngine {
         if (hasRoleCue) return true
 
         // 1b. Check if any known single-word cast name now appears adjacent to a new capitalized surname ("Ali Yılmaz")
+        // OR preceded by a title ("Müdür Weems", "Doktor Kerem") revealing role/full identity.
         val singleWordKnown = knownNames
             .map { normalizeTurkishEntityName(it) }
             .filter { it.length >= 2 && !it.contains(' ') }
         if (singleWordKnown.isNotEmpty()) {
+            val titleAlternation = TITLES.joinToString("|") { Regex.escape(it) }
             for (kn in singleWordKnown) {
-                val surnameRegex = Regex("""${WB_L}${Regex.escape(kn)}\s+($NAME_PATTERN)$WB_R""")
+                val escapedKn = Regex.escape(kn)
+                val surnameRegex = Regex("""${WB_L}$escapedKn\s+($NAME_PATTERN)$WB_R""")
                 val match = surnameRegex.find(clean)
                 if (match != null) {
                     val nextWordLower = trKey(stemTurkishProperName(match.groupValues[1]))
                     if (nextWordLower.length >= 2 && nextWordLower !in blacklist && HONORIFICS.none { trKey(it) == nextWordLower }) {
+                        return true
+                    }
+                }
+                if (titleAlternation.isNotBlank()) {
+                    val titlePrefixRegex = Regex("""(?i)${WB_L}(?:$titleAlternation)\s+$escapedKn$WB_R""")
+                    if (titlePrefixRegex.containsMatchIn(clean)) {
                         return true
                     }
                 }

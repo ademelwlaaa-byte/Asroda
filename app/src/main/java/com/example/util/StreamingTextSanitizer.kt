@@ -1,17 +1,24 @@
 package com.example.util
 
+import java.util.Locale
+
 /**
- * Katman 1 — Gerçek Zamanlı SSE Gizli Protokol & `<think>` Kalkanı.
+ * Katman 1 — Gerçek Zamanlı SSE Gizli Protokol & `<think>` Kalkanı (Yeniden Mimari).
  *
  * SSE akışından gelen 1-3 karakterlik parçalanmış token'ları canlı olarak süzer:
- * 1. `<think>...</think>`, `<reasoning>...</reasoning>` vb. blokları 0 karakter sızıntısıyla
- *    bastırır ve aktifken [isThinking] bayrağını `true` tutar.
- * 2. `[[STATE_JSON]]{...}[[/STATE_JSON]]`, `[[STATE_JSON {...}]]`, `[STATE_JSON {...}]`,
- *    satır başı `STATE_JSON: {...}`, markdown ```` ```json ```` protokol blokları ve çıplak
- *    satır sonu `\n{"emo":...}` bloklarını ilk tetikleyici karakterden itibaren lookahead
- *    tamponuyla yakalar; 0 karakter sızıntısıyla yutar, ham yanıtı [rawFullText] içinde korur.
- * 3. Normal köşeli parantez ifadelerini (ör. `[gülümseyerek]`, `[fısıldayarak]`) ve normal
- *    hikâye metnini önek eşleşmesi bozulduğu anda ekrana anında serbest bırakır.
+ * 1. `<think>`, `<reasoning>`, `<thought>`, `<scratchpad>`, `<internal>` bloklarını 0 karakter
+ *    sızıntısıyla bastırır ve aktifken [isThinking] bayrağını `true` tutar.
+ * 2. Boşluk & sarmalayıcı toleranslı önek algılama: `[[STATE_JSON`, `[[ STATE_JSON`, `[STATE_JSON`,
+ *    `[ STATE_JSON`, `` `[[STATE_JSON...` ``, `**[[STATE_JSON...**`, `[[STATE `, `[STATE `,
+ *    `[[MEMORY_SAVE`, `[MEMORY_SAVE`, `[CHARACTER_EMOTION`, `[CAST_MEMBER`, `[WORLD_ATMOSPHERE`,
+ *    `[ACTIVE_MEMORY_CALL`, `[EMOTION_UPDATE`, satır başı `STATE_JSON {`, protokol anahtarlı
+ *    ```` ```json ```` blokları ve satır başı çıplak `{"dom":...}` bloklarını 0 sızıntıyla yutar.
+ * 3. Hem tek köşeli hem çift köşeli tüm gizli etiketlerde dengeli `braceDepth` + `bracketDepth`
+ *    + `inJsonString` takibi yapar; iç JSON dizileri (`[...]`) yüzünden asla erken kapanmaz,
+ *    etiket sonrası fazladan `]`, `}`, `` ` ``, `**` artıklarını sessizce yutar.
+ * 4. `finish()` akış `[[`, `[S`, `<t`, `` ``` `` gibi yarım protokol parçalarında (uzunluk < 3
+ *    olsa bile!) koptuğunda bunları ASLA ekrana sızdırmaz; sondaki yetim `---` ve fazla boş
+ *    satırları temizler.
  */
 class StreamingTextSanitizer {
 
@@ -48,14 +55,18 @@ class StreamingTextSanitizer {
         )
         val HIDDEN_TAG_PREFIXES = listOf(
             "[[state ",
+            "[state ",
             "[[memory_save",
+            "[memory_save",
             "[[character_emotion",
-            "[[cast_member",
-            "[[world_atmosphere",
             "[character_emotion",
+            "[[cast_member",
             "[cast_member",
+            "[[world_atmosphere",
             "[world_atmosphere",
+            "[[active_memory_call",
             "[active_memory_call",
+            "[[emotion_update",
             "[emotion_update"
         )
         val BARE_LINE_PREFIXES = listOf("state_json")
@@ -63,9 +74,12 @@ class StreamingTextSanitizer {
             "\"emo\"",
             "\"mood\"",
             "\"dom\"",
+            "\"int\"",
             "\"aff\"",
             "\"trs\"",
             "\"skip\"",
+            "\"reapp\"",
+            "\"delta\"",
             "\"scene_time\"",
             "\"cast_emo\"",
             "\"cast_updates\"",
@@ -78,7 +92,7 @@ class StreamingTextSanitizer {
             "\"world_atmosphere\"",
             "\"story_skip\""
         )
-        const val LOOKAHEAD_RELEASE_LIMIT = 48
+        const val LOOKAHEAD_RELEASE_LIMIT = 56
     }
 
     private val rawBuffer = StringBuilder()
@@ -88,17 +102,25 @@ class StreamingTextSanitizer {
     private var mode: Mode = Mode.NORMAL
     private var atLineStart: Boolean = true
     private var expectedThinkClose: String = "</think>"
+    private var swallowedAnyHiddenTag: Boolean = false
 
-    // Legacy hidden tag tracking
+    // Post-tag stray closing punctuation absorber (e.g. extra `]`, `}`, `` ` ``, `*` right after tag close)
+    private var absorbTrailingJunkBudget: Int = 0
+    private var hiddenHadBoldWrapper: Boolean = false
+    private var hiddenHadTickWrapper: Boolean = false
+
+    // Balanced hidden tag tracking (BOTH single-bracket & double-bracket!)
     private var hiddenDoubleBracket: Boolean = false
     private var hiddenBraceDepth: Int = 0
+    private var hiddenBracketDepth: Int = 0
     private var hiddenInJsonString: Boolean = false
     private var hiddenEscapeNext: Boolean = false
     private var hiddenTrailingBracket: Boolean = false
 
-    // Dedicated STATE_JSON block tracking (handles both `[[STATE_JSON {...}]]` and `[[STATE_JSON]]{...}[[/STATE_JSON]]`)
+    // Dedicated STATE_JSON block tracking (`[[STATE_JSON {...}]]`, `[STATE_JSON {...}]`, `[[STATE_JSON]]{...}[[/STATE_JSON]]`)
     private var stateJsonSawOpeningBrace: Boolean = false
     private var stateJsonBraceDepth: Int = 0
+    private var stateJsonBracketDepth: Int = 0
     private var stateJsonInString: Boolean = false
     private var stateJsonEscapeNext: Boolean = false
     private var stateJsonJsonCompleted: Boolean = false
@@ -112,7 +134,7 @@ class StreamingTextSanitizer {
     private var bareJsonInString: Boolean = false
     private var bareJsonEscapeNext: Boolean = false
 
-    private var thinkCloseMatchBuf = StringBuilder()
+    private val thinkCloseMatchBuf = StringBuilder()
 
     val isThinking: Boolean
         get() = mode == Mode.IN_THINK_TAG
@@ -159,18 +181,26 @@ class StreamingTextSanitizer {
                 if (pending.isNotEmpty()) {
                     val remaining = pending.toString()
                     pending.setLength(0)
-                    if (!looksLikeHiddenOrThinkStart(remaining)) {
+                    if (!ProtocolTagStripper.isLikelyDanglingProtocolPrefix(remaining)) {
                         emitted.append(remaining)
                         visibleBuffer.append(remaining)
+                    } else {
+                        swallowedAnyHiddenTag = true
                     }
                 }
             }
             Mode.IN_CODE_FENCE_LOOKAHEAD -> {
                 val buffered = fenceLookaheadBuf.toString()
                 fenceLookaheadBuf.setLength(0)
-                if (!containsProtocolJsonKey(buffered) && !buffered.trimStart().startsWith("```json", ignoreCase = true)) {
+                val trimmedStart = buffered.trimStart()
+                if (!containsProtocolJsonKey(buffered) &&
+                    !trimmedStart.startsWith("```json", ignoreCase = true) &&
+                    trimmedStart != "```"
+                ) {
                     emitted.append(buffered)
                     visibleBuffer.append(buffered)
+                } else {
+                    swallowedAnyHiddenTag = true
                 }
                 mode = Mode.NORMAL
             }
@@ -180,11 +210,14 @@ class StreamingTextSanitizer {
                 if (!containsProtocolJsonKey(buffered) && !looksLikePartialProtocolKey(buffered)) {
                     emitted.append(buffered)
                     visibleBuffer.append(buffered)
+                } else {
+                    swallowedAnyHiddenTag = true
                 }
                 mode = Mode.NORMAL
             }
             else -> {
                 // Never flush unclosed think / state_json / hidden protocol blocks!
+                swallowedAnyHiddenTag = true
                 pending.setLength(0)
                 thinkCloseMatchBuf.setLength(0)
                 stateJsonTailBuf.setLength(0)
@@ -195,10 +228,27 @@ class StreamingTextSanitizer {
                 }
             }
         }
+
+        // Clean trailing orphaned `---` dividers and excess blank lines left behind by swallowed tags
+        if (swallowedAnyHiddenTag && visibleBuffer.isNotEmpty()) {
+            val cleaned = cleanTrailingArtifactsAfterSwallow(visibleBuffer.toString())
+            if (cleaned != visibleBuffer.toString()) {
+                visibleBuffer.setLength(0)
+                visibleBuffer.append(cleaned)
+            }
+        }
+
         return SanitizerDelta(
             visibleDelta = emitted.toString(),
             isThinking = false
         )
+    }
+
+    private fun cleanTrailingArtifactsAfterSwallow(text: String): String {
+        var result = text
+        result = result.replace(Regex("""(?m)(?:\n[ \t]*(?:---+|___+|\*\*\*+)[ \t]*)+$"""), "")
+        result = result.replace(Regex("""\n{3,}"""), "\n\n")
+        return result.trimEnd()
     }
 
     private fun emitChar(ch: Char, emitted: StringBuilder) {
@@ -229,8 +279,10 @@ class StreamingTextSanitizer {
     }
 
     private fun enterStateJsonMode() {
+        swallowedAnyHiddenTag = true
         stateJsonSawOpeningBrace = false
         stateJsonBraceDepth = 0
+        stateJsonBracketDepth = 0
         stateJsonInString = false
         stateJsonEscapeNext = false
         stateJsonJsonCompleted = false
@@ -262,22 +314,19 @@ class StreamingTextSanitizer {
                     if (stateJsonBraceDepth > 0) {
                         stateJsonBraceDepth--
                         if (stateJsonSawOpeningBrace && stateJsonBraceDepth == 0) {
-                            // Balanced JSON payload finished; now keep swallowing closing `]]` or `[[/STATE_JSON]]`
-                            // (or stay frozen through trailing whitespace/protocol end)
                             stateJsonJsonCompleted = true
                             stateJsonTailBuf.setLength(0)
                         }
                     }
                 }
+                '[' -> if (stateJsonSawOpeningBrace) stateJsonBracketDepth++
+                ']' -> if (stateJsonSawOpeningBrace && stateJsonBracketDepth > 0) stateJsonBracketDepth--
             }
             return
         }
 
-        // After the JSON payload closed (`}`), consume closing `]]` or `[[/STATE_JSON]]` tags silently.
-        // Because [[STATE_JSON]] is always at the end of a response, stay permanently latched inside
-        // IN_STATE_JSON_TAG unless an explicit closing tag finishes and a fresh non-protocol narrative
-        // line follows — wait: staying latched prevents ANY malformed duplicate trailing JSON or
-        // stray `[[/STATE_JSON]]` from ever leaking!
+        // [[STATE_JSON]] always appears at the end of a response; staying latched after JSON close
+        // swallows closing `]]`, `]]]`, `[[/STATE_JSON]]`, trailing `` ` `` / `**`, and any duplicate JSON.
         stateJsonTailBuf.append(ch)
         if (stateJsonTailBuf.length > 32) {
             stateJsonTailBuf.delete(0, stateJsonTailBuf.length - 32)
@@ -285,55 +334,76 @@ class StreamingTextSanitizer {
     }
 
     private fun processHiddenTagChar(ch: Char) {
-        if (hiddenDoubleBracket) {
-            if (hiddenInJsonString) {
-                if (hiddenEscapeNext) {
-                    hiddenEscapeNext = false
-                } else if (ch == '\\') {
-                    hiddenEscapeNext = true
-                } else if (ch == '"') {
-                    hiddenInJsonString = false
-                }
-                hiddenTrailingBracket = false
-                return
+        if (hiddenInJsonString) {
+            if (hiddenEscapeNext) {
+                hiddenEscapeNext = false
+            } else if (ch == '\\') {
+                hiddenEscapeNext = true
+            } else if (ch == '"') {
+                hiddenInJsonString = false
             }
+            hiddenTrailingBracket = false
+            return
+        }
 
-            when (ch) {
-                '"' -> {
-                    hiddenInJsonString = true
+        when (ch) {
+            '"' -> {
+                hiddenInJsonString = true
+                hiddenTrailingBracket = false
+            }
+            '{' -> {
+                hiddenBraceDepth++
+                hiddenTrailingBracket = false
+            }
+            '}' -> {
+                if (hiddenBraceDepth > 0) hiddenBraceDepth--
+                hiddenTrailingBracket = false
+            }
+            '[' -> {
+                hiddenBracketDepth++
+                hiddenTrailingBracket = false
+            }
+            ']' -> {
+                if (hiddenBracketDepth > 0) {
+                    hiddenBracketDepth--
                     hiddenTrailingBracket = false
-                }
-                '{' -> {
-                    hiddenBraceDepth++
+                } else if (hiddenBraceDepth > 0) {
+                    // Still inside a JSON object -> cannot be outer tag close
                     hiddenTrailingBracket = false
-                }
-                '}' -> {
-                    if (hiddenBraceDepth > 0) hiddenBraceDepth--
-                    hiddenTrailingBracket = false
-                }
-                ']' -> {
-                    if (hiddenBraceDepth <= 0) {
-                        if (hiddenTrailingBracket) {
-                            hiddenTrailingBracket = false
-                            hiddenDoubleBracket = false
-                            hiddenBraceDepth = 0
-                            mode = Mode.NORMAL
-                        } else {
-                            hiddenTrailingBracket = true
-                        }
+                } else if (hiddenDoubleBracket) {
+                    if (hiddenTrailingBracket) {
+                        exitHiddenTagCleanly()
                     } else {
-                        hiddenTrailingBracket = false
+                        hiddenTrailingBracket = true
                     }
+                } else {
+                    exitHiddenTagCleanly()
                 }
-                else -> {
+            }
+            '\n' -> {
+                if (hiddenDoubleBracket && hiddenTrailingBracket && hiddenBraceDepth == 0 && hiddenBracketDepth == 0) {
+                    // Model emitted malformed single `]` on a `[[TAG ...]` right before newline
+                    exitHiddenTagCleanly()
+                    atLineStart = true
+                } else {
                     hiddenTrailingBracket = false
                 }
             }
-        } else {
-            if (ch == ']') {
-                mode = Mode.NORMAL
+            else -> {
+                hiddenTrailingBracket = false
             }
         }
+    }
+
+    private fun exitHiddenTagCleanly() {
+        hiddenTrailingBracket = false
+        hiddenDoubleBracket = false
+        hiddenBraceDepth = 0
+        hiddenBracketDepth = 0
+        hiddenInJsonString = false
+        hiddenEscapeNext = false
+        absorbTrailingJunkBudget = if (hiddenHadBoldWrapper) 4 else if (hiddenHadTickWrapper) 3 else 2
+        mode = Mode.NORMAL
     }
 
     private fun processCodeFenceLookaheadChar(ch: Char, emitted: StringBuilder) {
@@ -341,13 +411,13 @@ class StreamingTextSanitizer {
         val text = fenceLookaheadBuf.toString()
 
         if (containsProtocolJsonKey(text)) {
+            swallowedAnyHiddenTag = true
             fenceLookaheadBuf.setLength(0)
             fenceClosingTickCount = 0
             mode = Mode.IN_CODE_FENCE_HIDDEN
             return
         }
 
-        // Check if this fence closed early without protocol keys
         if (text.length > 6 && text.endsWith("```")) {
             fenceLookaheadBuf.setLength(0)
             mode = Mode.NORMAL
@@ -355,10 +425,9 @@ class StreamingTextSanitizer {
             return
         }
 
-        // Once we've read past the header line + enough body chars to decide:
         val firstNewline = text.indexOf('\n')
         if (firstNewline >= 0) {
-            val header = text.substring(3, firstNewline).trim().lowercase(java.util.Locale.ROOT)
+            val header = text.substring(3, firstNewline).trim().lowercase(Locale.ROOT)
             val body = text.substring(firstNewline + 1)
             val isJsonOrPlainFence = header.isEmpty() || header == "json"
             val trimmedBody = body.trimStart()
@@ -386,6 +455,7 @@ class StreamingTextSanitizer {
             fenceClosingTickCount++
             if (fenceClosingTickCount >= 3) {
                 fenceClosingTickCount = 0
+                absorbTrailingJunkBudget = 2
                 mode = Mode.NORMAL
                 atLineStart = false
             }
@@ -399,7 +469,7 @@ class StreamingTextSanitizer {
         val text = bareJsonLookaheadBuf.toString()
 
         if (containsProtocolJsonKey(text)) {
-            // Switch to hidden bare JSON tracking, replaying brace state from buffered text
+            swallowedAnyHiddenTag = true
             bareJsonBraceDepth = 0
             bareJsonInString = false
             bareJsonEscapeNext = false
@@ -413,10 +483,9 @@ class StreamingTextSanitizer {
             return
         }
 
-        // If clearly NOT JSON object key syntax (e.g. `{normal text}`), release immediately
         val afterBrace = text.substring(1).trimStart()
         val invalidForJson = (afterBrace.isNotEmpty() && afterBrace[0] != '"') ||
-            text.length >= LOOKAHEAD_RELEASE_LIMIT && !looksLikePartialProtocolKey(text)
+            (text.length >= LOOKAHEAD_RELEASE_LIMIT && !looksLikePartialProtocolKey(text))
 
         if (invalidForJson) {
             bareJsonLookaheadBuf.setLength(0)
@@ -443,6 +512,7 @@ class StreamingTextSanitizer {
                 if (bareJsonBraceDepth > 0) {
                     bareJsonBraceDepth--
                     if (bareJsonBraceDepth == 0) {
+                        absorbTrailingJunkBudget = 2
                         mode = Mode.NORMAL
                         atLineStart = false
                     }
@@ -452,12 +522,32 @@ class StreamingTextSanitizer {
     }
 
     private fun processNormalChar(ch: Char, emitted: StringBuilder) {
+        // Swallow stray extra `]`, `}`, `` ` ``, `*` immediately after a closed hidden tag
+        if (absorbTrailingJunkBudget > 0 && pending.isEmpty()) {
+            val isStrayCloser = ch == ']' || ch == '}' ||
+                (hiddenHadTickWrapper && ch == '`') ||
+                (hiddenHadBoldWrapper && ch == '*')
+            if (isStrayCloser) {
+                absorbTrailingJunkBudget--
+                return
+            } else {
+                absorbTrailingJunkBudget = 0
+                hiddenHadBoldWrapper = false
+                hiddenHadTickWrapper = false
+            }
+        }
+
         if (pending.isEmpty()) {
             when {
                 ch == '<' || ch == '[' -> {
                     pending.append(ch)
                 }
-                ch == '`' && atLineStart -> {
+                ch == '`' -> {
+                    // Catches both line-start ```json fences and inline `[[STATE_JSON...]]`
+                    pending.append(ch)
+                }
+                ch == '*' && atLineStart -> {
+                    // Catches line-start `**[[STATE_JSON...]]**` while releasing normal `*eylem*` immediately on char 2
                     pending.append(ch)
                 }
                 ch == '{' && atLineStart -> {
@@ -469,7 +559,6 @@ class StreamingTextSanitizer {
                     pending.append(ch)
                 }
                 ch == ' ' || ch == '\t' -> {
-                    // Keep atLineStart true across leading indentation so indented `{` or ` ``` ` is still caught
                     emitted.append(ch)
                 }
                 else -> {
@@ -481,7 +570,6 @@ class StreamingTextSanitizer {
 
         pending.append(ch)
         val rawPending = pending.toString()
-        val lower = rawPending.lowercase(java.util.Locale.ROOT)
 
         // 0. Check markdown code fence start (` ``` `)
         if (rawPending == "```") {
@@ -495,9 +583,35 @@ class StreamingTextSanitizer {
             return
         }
 
+        // Normalize optional bold (`**`), backtick (`` ` ``), and inner whitespace after `[` / `[[`
+        val hadBold = rawPending.startsWith("**")
+        val hadTick = rawPending.startsWith("`") && !rawPending.startsWith("``")
+        val unwrapped = when {
+            hadBold -> rawPending.substring(2)
+            hadTick -> rawPending.substring(1)
+            else -> rawPending
+        }
+        // Keep buffering `*` only if it can become `**[` or `**S`
+        if (rawPending == "*" || rawPending == "**") {
+            return
+        }
+        if (hadBold && unwrapped.isNotEmpty() && unwrapped[0] != '[' && unwrapped[0] != 'S' && unwrapped[0] != 's') {
+            pending.setLength(0)
+            emitString(rawPending, emitted)
+            return
+        }
+        if (hadTick && unwrapped.isNotEmpty() && unwrapped[0] != '[' && unwrapped[0] != '`' && unwrapped[0] != 'S' && unwrapped[0] != 's') {
+            pending.setLength(0)
+            emitString(rawPending, emitted)
+            return
+        }
+
+        // Collapse spaces right after `[` or `[[` so `[[ state_json` & `[ state_json` match seamlessly
+        val normalizedLower = normalizeBracketWhitespace(unwrapped).lowercase(Locale.ROOT)
+
         // 1. Check exact think/reasoning open tag match
         for (openTag in THINK_OPEN_TAGS) {
-            if (lower == openTag) {
+            if (normalizedLower == openTag) {
                 expectedThinkClose = THINK_CLOSE_BY_OPEN[openTag] ?: "</think>"
                 thinkCloseMatchBuf.setLength(0)
                 pending.setLength(0)
@@ -508,23 +622,31 @@ class StreamingTextSanitizer {
 
         // 2. Check exact STATE_JSON tag match (bracketed or line-start bare `STATE_JSON`)
         for (statePrefix in STATE_JSON_PREFIXES) {
-            if (lower == statePrefix) {
+            if (normalizedLower == statePrefix) {
+                hiddenHadBoldWrapper = hadBold
+                hiddenHadTickWrapper = hadTick
                 enterStateJsonMode()
                 return
             }
         }
         for (barePrefix in BARE_LINE_PREFIXES) {
-            if (lower == barePrefix) {
+            if (normalizedLower == barePrefix) {
+                hiddenHadBoldWrapper = hadBold
+                hiddenHadTickWrapper = hadTick
                 enterStateJsonMode()
                 return
             }
         }
 
-        // 3. Check exact legacy hidden tag prefix match
+        // 3. Check exact legacy/internal hidden tag prefix match
         for (hiddenPrefix in HIDDEN_TAG_PREFIXES) {
-            if (lower == hiddenPrefix) {
+            if (normalizedLower == hiddenPrefix) {
+                swallowedAnyHiddenTag = true
+                hiddenHadBoldWrapper = hadBold
+                hiddenHadTickWrapper = hadTick
                 hiddenDoubleBracket = hiddenPrefix.startsWith("[[")
                 hiddenBraceDepth = 0
+                hiddenBracketDepth = 0
                 hiddenInJsonString = false
                 hiddenEscapeNext = false
                 hiddenTrailingBracket = false
@@ -535,10 +657,10 @@ class StreamingTextSanitizer {
         }
 
         // 4. Still a potential prefix of any think, state_json, bare line-start, or hidden tag? Keep buffering.
-        val couldBeThink = THINK_OPEN_TAGS.any { it.startsWith(lower) }
-        val couldBeState = STATE_JSON_PREFIXES.any { it.startsWith(lower) }
-        val couldBeHidden = HIDDEN_TAG_PREFIXES.any { it.startsWith(lower) }
-        val couldBeBare = BARE_LINE_PREFIXES.any { it.startsWith(lower) }
+        val couldBeThink = !hadBold && !hadTick && THINK_OPEN_TAGS.any { it.startsWith(normalizedLower) }
+        val couldBeState = STATE_JSON_PREFIXES.any { it.startsWith(normalizedLower) }
+        val couldBeHidden = HIDDEN_TAG_PREFIXES.any { it.startsWith(normalizedLower) }
+        val couldBeBare = BARE_LINE_PREFIXES.any { it.startsWith(normalizedLower) }
         if (couldBeThink || couldBeState || couldBeHidden || couldBeBare) {
             return
         }
@@ -554,8 +676,20 @@ class StreamingTextSanitizer {
         }
     }
 
+    private fun normalizeBracketWhitespace(text: String): String {
+        if (text.isEmpty() || text[0] != '[') return text
+        var idx = 0
+        while (idx < text.length && idx < 2 && text[idx] == '[') idx++
+        val brackets = text.substring(0, idx)
+        var restStart = idx
+        while (restStart < text.length && (text[restStart] == ' ' || text[restStart] == '\t')) {
+            restStart++
+        }
+        return brackets + text.substring(restStart)
+    }
+
     private fun containsProtocolJsonKey(text: String): Boolean {
-        val lower = text.lowercase(java.util.Locale.ROOT)
+        val lower = text.lowercase(Locale.ROOT)
         return PROTOCOL_JSON_KEYS.any { key ->
             val idx = lower.indexOf(key)
             idx >= 0 && lower.indexOf(':', idx + key.length).let { colonIdx ->
@@ -565,21 +699,12 @@ class StreamingTextSanitizer {
     }
 
     private fun looksLikePartialProtocolKey(text: String): Boolean {
-        val lower = text.lowercase(java.util.Locale.ROOT)
+        val lower = text.lowercase(Locale.ROOT)
         val firstQuote = lower.indexOf('"')
         if (firstQuote < 0) return lower.trim().startsWith("{")
         val tail = lower.substring(firstQuote)
         return PROTOCOL_JSON_KEYS.any { key ->
             key.startsWith(tail) || tail.startsWith(key)
         }
-    }
-
-    private fun looksLikeHiddenOrThinkStart(text: String): Boolean {
-        val lower = text.lowercase(java.util.Locale.ROOT)
-        if (lower.length < 3) return false
-        return THINK_OPEN_TAGS.any { it.startsWith(lower) } ||
-            STATE_JSON_PREFIXES.any { it.startsWith(lower) } ||
-            HIDDEN_TAG_PREFIXES.any { it.startsWith(lower) } ||
-            BARE_LINE_PREFIXES.any { it.startsWith(lower) }
     }
 }

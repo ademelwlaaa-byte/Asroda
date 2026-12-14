@@ -802,6 +802,8 @@ data class EmotionState(
             }
         }
 
+        fun createDefault(): EmotionState = DEFAULT
+
         fun calculateBaselineEmotionState(
             aiName: String,
             personality: String,

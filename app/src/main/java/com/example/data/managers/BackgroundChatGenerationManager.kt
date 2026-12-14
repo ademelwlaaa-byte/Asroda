@@ -90,6 +90,9 @@ class BackgroundChatGenerationManager(
     private val _generatingSceneImageIds = MutableStateFlow<Set<String>>(emptySet())
     val generatingSceneImageIds: StateFlow<Set<String>> = _generatingSceneImageIds.asStateFlow()
 
+    private val _incompleteMessageIds = MutableStateFlow<Set<String>>(emptySet())
+    val incompleteMessageIds: StateFlow<Set<String>> = _incompleteMessageIds.asStateFlow()
+
     private val _milestoneEvents = MutableSharedFlow<MilestoneEntity>(extraBufferCapacity = 8)
     val milestoneEvents: SharedFlow<MilestoneEntity> = _milestoneEvents.asSharedFlow()
 
@@ -467,6 +470,10 @@ class BackgroundChatGenerationManager(
             beforeFinalPersist?.invoke()
 
             val sanitizedReply = ResponseSanitizer.sanitizeForDisplay(replyText).ifBlank { replyText }
+            // Guarantee final words are flushed to UI BEFORE persisting to Room (eliminates 33ms coalesce drop)
+            if (placeholderInserted && _botStates.value[storageBotId]?.streamingMsgId == liveMsgId) {
+                publishNow(sanitizedReply, false)
+            }
             val finalAiMsg = if (isReuse && saveAsNewVersion) {
                 repository.appendAndActivateMessageVersion(
                     botId = storageBotId,
@@ -496,6 +503,10 @@ class BackgroundChatGenerationManager(
                     speakerBotId = speakerBotId,
                     speakerName = speakerName
                 ).also { repository.saveMessage(it) }
+            }
+
+            _incompleteMessageIds.update { set ->
+                if (replyResult.isIncomplete) set + finalAiMsg.id else set - finalAiMsg.id
             }
 
             if (storageBotId == bot.id) {
@@ -569,6 +580,8 @@ class BackgroundChatGenerationManager(
             val currentBot = repository.getBot(botId) ?: return@launchBotGeneration
             updateBotState(botId) { it.copy(botName = resolveDisplayName(currentBot)) }
             syncForegroundService()
+            var savedUserMsg: MessageEntity? = null
+            var savedAnyAssistant = false
             try {
                 repository.resetRegenerateCount(botId)
 
@@ -578,9 +591,11 @@ class BackgroundChatGenerationManager(
                     botId = botId,
                     role = "user",
                     text = sanitizedText,
-                    timestamp = now
+                    timestamp = now,
+                    status = "success"
                 )
                 repository.saveMessage(userMsg)
+                savedUserMsg = userMsg
 
                 val currentMsgs = repository.getMessageListForBot(botId)
                 val previousAtmosphere = currentBot.worldAtmosphere
@@ -623,6 +638,7 @@ class BackgroundChatGenerationManager(
                         speakerName = if (isGuestTurn) speakerBot.aiName.ifBlank { speakerBot.universeName } else "",
                         extraSystemDirective = isolationDirective
                     )
+                    savedAnyAssistant = true
                     runningMsgs = runningMsgs + aiMsg
                     if (!isGuestTurn) {
                         primaryAiMsg = aiMsg
@@ -674,6 +690,11 @@ class BackgroundChatGenerationManager(
             } catch (_: CancellationException) {
                 // User explicitly stopped generation
             } catch (e: Exception) {
+                if (!savedAnyAssistant && savedUserMsg != null) {
+                    try {
+                        repository.saveMessage(savedUserMsg!!.copy(status = "failed"))
+                    } catch (_: Exception) {}
+                }
                 setBotError(botId, ApiErrorFormatter.formatException(e))
             }
         }
@@ -681,9 +702,19 @@ class BackgroundChatGenerationManager(
 
     fun retryMessage(botId: String, msgId: String, botNameHint: String = "") {
         launchBotGeneration(botId = botId, initialBotNameHint = botNameHint) {
+            var retryingUserMsg: MessageEntity? = null
+            var savedAssistant = false
             try {
                 cancelPostTurnExtraction(botId)
-                repository.deleteMessage(msgId)
+                val allExisting = repository.getMessageListForBot(botId)
+                val target = allExisting.firstOrNull { it.id == msgId }
+                if (target != null && target.role == "user") {
+                    // Failed user message: preserve the user's RP text and reset status to "success"
+                    retryingUserMsg = target.copy(status = "success")
+                    repository.saveMessage(retryingUserMsg!!)
+                } else {
+                    repository.deleteMessage(msgId)
+                }
                 _botDataRefreshEvents.tryEmit(botId)
 
                 val currentBot = repository.getBot(botId) ?: return@launchBotGeneration
@@ -696,6 +727,7 @@ class BackgroundChatGenerationManager(
                     messagesForPrompt = currentMsgs,
                     timestampHint = now
                 )
+                savedAssistant = true
                 val freshBot = repository.getBot(botId) ?: currentBot
                 repository.saveBot(freshBot.copy(updatedAt = System.currentTimeMillis()))
                 replyResult.unlockedMilestone?.let { _milestoneEvents.tryEmit(it) }
@@ -718,6 +750,136 @@ class BackgroundChatGenerationManager(
                 if (shouldRunSummarization(botId, finalMsgs.size)) {
                     repository.updateMemorySummaries(freshBot, finalMsgs)
                     markSummarizationDone(botId, finalMsgs.size)
+                }
+            } catch (_: CancellationException) {
+            } catch (e: Exception) {
+                if (!savedAssistant && retryingUserMsg != null) {
+                    try {
+                        repository.saveMessage(retryingUserMsg!!.copy(status = "failed"))
+                    } catch (_: Exception) {}
+                }
+                setBotError(botId, ApiErrorFormatter.formatException(e))
+            }
+        }
+    }
+
+    /**
+     * Bölüm 2: Yarım kalmış bir AI mesajını yeni ayrı balon açmadan, doğrudan aynı balonun sonundan
+     * dikişsiz olarak tamamlar ve `MessageEntity` ile sürüm geçmişini tutarlı biçimde günceller.
+     */
+    fun completeTruncatedMessage(botId: String, msgId: String, botNameHint: String = "") {
+        launchBotGeneration(botId = botId, initialBotNameHint = botNameHint) {
+            val currentBot = repository.getBot(botId) ?: return@launchBotGeneration
+            updateBotState(botId) { it.copy(botName = resolveDisplayName(currentBot)) }
+            syncForegroundService()
+            try {
+                val allMsgs = repository.getMessageListForBot(botId)
+                val targetIdx = allMsgs.indexOfFirst { it.id == msgId && it.role == "assistant" }
+                if (targetIdx < 0) return@launchBotGeneration
+                val targetMsg = allMsgs[targetIdx]
+                val existingPrefix = ResponseSanitizer.sanitizeForDisplay(targetMsg.text).trim()
+                if (existingPrefix.isBlank()) return@launchBotGeneration
+
+                val priorMsgs = allMsgs.subList(0, targetIdx)
+                val tailSnippet = existingPrefix.takeLast(700)
+                val continuationPrompt = MessageEntity(
+                    id = "manual_complete_${System.currentTimeMillis()}",
+                    botId = botId,
+                    role = "user",
+                    text = "[KESİNTİSİZ DEVAM KOMUTU]: Önceki yanıtın tam şu kelimede yarıda kesildi:\n\"\"\"$tailSnippet\"\"\"\n" +
+                        "Önceki cümleleri ASLA tekrar etme; kaldığın kelimeden/noktadan itibaren aynı tonla dikişsiz devam edip sahneyi doğal bir cümle sonuyla tamamla ve yalnızca en sona [[STATE_JSON {...}]] ekle.",
+                    timestamp = System.currentTimeMillis()
+                )
+                val promptMsgs = priorMsgs + targetMsg.copy(text = existingPrefix) + continuationPrompt
+
+                updateBotState(botId) { prev ->
+                    prev.copy(
+                        streamingMsgId = msgId,
+                        streamingText = existingPrefix,
+                        isStreamingThinking = false
+                    )
+                }
+
+                val replyResult = repository.generateAiReplyStream(
+                    bot = currentBot,
+                    messages = promptMsgs,
+                    skipDynamicDifficultyUpdate = true,
+                    onFirstToken = {},
+                    onResetVisibleStream = {
+                        updateBotState(botId) { prev ->
+                            if (prev.streamingMsgId == msgId) prev.copy(streamingText = existingPrefix) else prev
+                        }
+                    },
+                    onVisibleDelta = { visibleSuffix, isThinking ->
+                        val liveJoined = if (visibleSuffix.isNotBlank()) {
+                            ProviderFallbackManager.joinSeamlessContinuation(existingPrefix, visibleSuffix)
+                        } else existingPrefix
+                        updateBotState(botId) { prev ->
+                            if (prev.streamingMsgId == msgId) {
+                                prev.copy(streamingText = liveJoined, isStreamingThinking = isThinking)
+                            } else prev
+                        }
+                    }
+                )
+
+                val cleanSuffix = ResponseSanitizer.sanitizeForDisplay(replyResult.replyText).trim()
+                if (cleanSuffix.isBlank()) {
+                    throw IllegalStateException("Devam metni üretilemedi, lütfen tekrar deneyin.")
+                }
+                val finalJoined = ProviderFallbackManager.joinSeamlessContinuation(existingPrefix, cleanSuffix)
+                updateBotState(botId) { prev ->
+                    if (prev.streamingMsgId == msgId) prev.copy(streamingText = finalJoined, isStreamingThinking = false) else prev
+                }
+
+                val updatedMsg = targetMsg.copy(
+                    text = finalJoined,
+                    status = "success",
+                    provider = replyResult.usedProvider.ifBlank { targetMsg.provider }
+                )
+                repository.saveMessage(updatedMsg)
+
+                val stillIncomplete = ProviderFallbackManager.isMessageIncomplete(
+                    visibleText = finalJoined,
+                    finishReason = replyResult.finishReason,
+                    streamInterrupted = false
+                )
+                _incompleteMessageIds.update { set ->
+                    if (stillIncomplete) set + msgId else set - msgId
+                }
+                clearStreamingForBot(botId)
+                _botDataRefreshEvents.tryEmit(botId)
+            } catch (_: CancellationException) {
+                clearStreamingForBot(botId)
+            } catch (e: Exception) {
+                clearStreamingForBot(botId)
+                setBotError(botId, ApiErrorFormatter.formatException(e))
+            }
+        }
+    }
+
+    /**
+     * Aktif birincil sağlayıcıya kısa soğuma (25 sn) koyup sıradaki sağlıklı yedek sağlayıcıyla
+     * son başarısız turu tek dokunuşla yeniden dener.
+     */
+    fun retryWithBackupProvider(botId: String, botNameHint: String = "") {
+        appScope.launch {
+            try {
+                val settings = repository.getOrCreateSettings()
+                val primary = settings.selectedProvider.lowercase(java.util.Locale.ROOT).trim()
+                if (primary.isNotBlank()) {
+                    ProviderHealthTracker.recordFailure(
+                        providerKey = primary,
+                        failureType = ProviderFailureType.RATE_LIMIT,
+                        errorMessage = "Kullanıcı yedek sağlayıcıya geçti",
+                        retryAfterSeconds = 25L
+                    )
+                }
+                val msgs = repository.getMessageListForBot(botId)
+                val failedUser = msgs.lastOrNull { it.role == "user" && it.status == "failed" }
+                if (failedUser != null) {
+                    retryMessage(botId, failedUser.id, botNameHint)
+                } else {
+                    regenerateLastResponse(botId, botNameHint)
                 }
             } catch (_: CancellationException) {
             } catch (e: Exception) {

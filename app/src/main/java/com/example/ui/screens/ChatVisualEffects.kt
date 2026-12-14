@@ -40,24 +40,11 @@ import androidx.compose.ui.unit.sp
 import com.example.ui.theme.DisplaySerifFontFamily
 import com.example.ui.theme.LiterarySerifFontFamily
 
-private val NARRATIVE_FORMAT_REGEX = Regex("(\"[^\"]*\")|(“[^”]*”)|(«[^»]*»)|(\\*[^\\*]*\\*)")
+private val NARRATIVE_FORMAT_REGEX = Regex("(\\*\\*[^\\*\\n]+\\*\\*)|(\"[^\"\\n]+\")|(“[^”\\n]+”)|(«[^»\\n]+»)|(\\*[^\\*\\n]+\\*)")
 
 // Helper function to format spoken dialogue and narrative actions in AI messages with mandatory Literary Serif font
 fun formatNarrativeText(text: String): AnnotatedString {
     val clean = cleanCopyText(text)
-        .replace(
-            "gizlemeye çalışarak. \"İstediğimiz",
-            "gizlemeye çalışarak.\n\n“İstediğimiz"
-        )
-        .replace(
-            "gizlemeye çalışarak. “İstediğimiz",
-            "gizlemeye çalışarak.\n\n“İstediğimiz"
-        )
-        .replace("\"Tam zamanında geldin Rider,\"", "“Tam zamanında geldin Rider,”")
-        .replace(
-            "\"İstediğimiz veri çipi elimizde ama izimizdeler. Planı devreye sokmaya hazır mısın?\"",
-            "“İstediğimiz veri çipi elimizde ama izimizdeler. Planı devreye sokmaya hazır mısın?”"
-        )
     return buildAnnotatedString {
         var lastIdx = 0
         val matches = NARRATIVE_FORMAT_REGEX.findAll(clean)
@@ -68,7 +55,7 @@ fun formatNarrativeText(text: String): AnnotatedString {
             if (start > lastIdx) {
                 withStyle(
                     style = SpanStyle(
-                        color = Color.White.copy(alpha = 0.95f),
+                        color = Color(0xFFF3ECFF).copy(alpha = 0.94f),
                         fontFamily = LiterarySerifFontFamily
                     )
                 ) {
@@ -76,28 +63,43 @@ fun formatNarrativeText(text: String): AnnotatedString {
                 }
             }
             val matchedStr = clean.substring(start, end)
-            if (matchedStr.startsWith("*") && matchedStr.endsWith("*")) {
-                withStyle(
-                    style = SpanStyle(
-                        color = Color.White.copy(alpha = 0.95f),
-                        fontFamily = LiterarySerifFontFamily
-                    )
-                ) {
-                    append(matchedStr)
+            when {
+                matchedStr.startsWith("**") && matchedStr.endsWith("**") && matchedStr.length > 4 -> {
+                    withStyle(
+                        style = SpanStyle(
+                            color = Color(0xFFFFFFFF),
+                            fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold,
+                            fontFamily = LiterarySerifFontFamily
+                        )
+                    ) {
+                        append(matchedStr.substring(2, matchedStr.length - 2))
+                    }
                 }
-            } else {
-                val curlyDialogue = if (matchedStr.startsWith("\"") && matchedStr.endsWith("\"") && matchedStr.length >= 2) {
-                    "“" + matchedStr.substring(1, matchedStr.length - 1) + "”"
-                } else {
-                    matchedStr
+                matchedStr.startsWith("*") && matchedStr.endsWith("*") && matchedStr.length > 2 -> {
+                    withStyle(
+                        style = SpanStyle(
+                            color = Color(0xFFD8C8F6),
+                            fontStyle = androidx.compose.ui.text.font.FontStyle.Italic,
+                            fontFamily = LiterarySerifFontFamily
+                        )
+                    ) {
+                        append(matchedStr.substring(1, matchedStr.length - 1))
+                    }
                 }
-                withStyle(
-                    style = SpanStyle(
-                        color = Color.White.copy(alpha = 0.98f),
-                        fontFamily = LiterarySerifFontFamily
-                    )
-                ) {
-                    append(curlyDialogue)
+                else -> {
+                    val curlyDialogue = if (matchedStr.startsWith("\"") && matchedStr.endsWith("\"") && matchedStr.length >= 2) {
+                        "“" + matchedStr.substring(1, matchedStr.length - 1) + "”"
+                    } else {
+                        matchedStr
+                    }
+                    withStyle(
+                        style = SpanStyle(
+                            color = Color(0xFFFCF9FF),
+                            fontFamily = LiterarySerifFontFamily
+                        )
+                    ) {
+                        append(curlyDialogue)
+                    }
                 }
             }
             lastIdx = end
@@ -105,7 +107,7 @@ fun formatNarrativeText(text: String): AnnotatedString {
         if (lastIdx < clean.length) {
             withStyle(
                 style = SpanStyle(
-                    color = Color.White.copy(alpha = 0.95f),
+                    color = Color(0xFFF3ECFF).copy(alpha = 0.94f),
                     fontFamily = LiterarySerifFontFamily
                 )
             ) {

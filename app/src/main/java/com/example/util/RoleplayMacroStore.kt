@@ -63,6 +63,17 @@ object RoleplayMacroStore {
         return updated
     }
 
+    fun updateMacro(context: Context, macroId: String, label: String, text: String): List<Macro> {
+        val cleanLabel = label.trim().take(40)
+        val cleanText = text.trim().take(600)
+        if (cleanLabel.isBlank() || cleanText.isBlank()) return loadMacros(context)
+        val updated = loadMacros(context).map { m ->
+            if (m.id == macroId) m.copy(label = cleanLabel, text = cleanText) else m
+        }
+        persist(context, updated)
+        return updated
+    }
+
     fun removeMacro(context: Context, macroId: String): List<Macro> {
         val updated = loadMacros(context).filterNot { it.id == macroId }
         persist(context, updated)

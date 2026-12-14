@@ -696,7 +696,18 @@ class BotLifecycleAndRollbackManager(
     }
 
     suspend fun searchMessages(botId: String, query: String): List<MessageEntity> =
-        messageDao.searchMessages(botId, query)
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            val trimmed = query.trim()
+            if (trimmed.isEmpty()) return@withContext emptyList()
+            val foldedNeedle = com.example.util.ChatSearchHelper.foldTurkish(trimmed)
+            if (foldedNeedle.isEmpty()) return@withContext emptyList()
+            val allMsgs = messageDao.getMessagesForBotList(botId)
+            allMsgs.filter { msg ->
+                if (msg.role != "user" && msg.role != "assistant") return@filter false
+                val visible = com.example.data.repository.EmochiRepository.cleanEmotionTags(msg.text)
+                visible.isNotBlank() && com.example.util.ChatSearchHelper.foldTurkish(visible).contains(foldedNeedle)
+            }
+        }
 
     suspend fun toggleMessageStar(msgId: String) {
         val msg = messageDao.getMessageById(msgId) ?: return
@@ -1373,6 +1384,7 @@ class BotLifecycleAndRollbackManager(
         messageId: String,
         targetVersionIndex: Int
     ): MessageVersionEntity? = withContext(Dispatchers.IO) {
+        utilityAiCoordinator.invalidateBot(botId)
         val targetVersion = messageVersionDao.getVersion(messageId, targetVersionIndex) ?: return@withContext null
         rollbackMessageTurnData(
             botId = botId,

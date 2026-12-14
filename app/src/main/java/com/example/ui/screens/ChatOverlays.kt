@@ -61,12 +61,15 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Face
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Wallpaper
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.Dp
@@ -450,7 +453,10 @@ internal fun ChatFloatingErrorBanner(
     onRetryFromBanner: (() -> Unit)?,
     onClearError: () -> Unit,
     modifier: Modifier = Modifier,
-    isSending: Boolean = false
+    isSending: Boolean = false,
+    onRetryWithBackupProvider: (() -> Unit)? = null,
+    onOpenApiSettings: (() -> Unit)? = null,
+    onRetryLiteraryFraming: (() -> Unit)? = null
 ) {
     AnimatedVisibility(
         visible = !errorMessage.isNullOrBlank(),
@@ -465,6 +471,17 @@ internal fun ChatFloatingErrorBanner(
         ) { -it } + fadeOut(tween(150))
     ) {
         val err = errorMessage.orEmpty()
+        val category = remember(err) {
+            com.example.util.ProviderErrorCategoryClassifier.classify(null, err)
+        }
+        val isCensorshipLike = remember(err) {
+            val l = err.lowercase(java.util.Locale.forLanguageTag("tr-TR"))
+            l.contains("filtre") || l.contains("safety") || l.contains("sansür") ||
+                l.contains("içerik") || l.contains("reddet") || l.contains("engellendi")
+        }
+        val diagnosticLabel = remember(category, isCensorshipLike) {
+            if (isCensorshipLike) "🎭 İçerik Filtresi" else category.badge
+        }
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -487,75 +504,119 @@ internal fun ChatFloatingErrorBanner(
                 .padding(horizontal = 14.dp, vertical = 10.dp)
                 .testTag("chat_floating_error_banner")
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-                modifier = Modifier.fillMaxWidth()
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.weight(1f)
+                    verticalAlignment = Alignment.Top,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier.fillMaxWidth()
                 ) {
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(3.dp)
+                    ) {
+                        Text(
+                            text = diagnosticLabel,
+                            color = Color(0xFFFDE68A),
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = err,
+                            color = Color(0xFFFECACA),
+                            fontSize = 12.sp,
+                            lineHeight = 16.sp,
+                            maxLines = 3,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
                     Box(
                         modifier = Modifier
-                            .size(28.dp)
+                            .size(32.dp)
                             .clip(CircleShape)
-                            .background(Color(0x38F87171)),
+                            .background(Color(0x30F87171))
+                            .clickable(onClick = onClearError)
+                            .testTag("dismiss_error_banner_btn"),
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
                             Icons.Default.Close,
-                            contentDescription = null,
-                            tint = EmochiError,
+                            contentDescription = "Hatayı kapat",
+                            tint = Color(0xFFFECACA),
                             modifier = Modifier.size(14.dp)
                         )
                     }
-                    Spacer(modifier = Modifier.width(10.dp))
-                    Text(
-                        text = err,
-                        color = Color(0xFFFECACA),
-                        fontSize = 12.sp,
-                        lineHeight = 16.sp,
-                        maxLines = 4,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f)
-                    )
                 }
-                Spacer(modifier = Modifier.width(8.dp))
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    if (onRetryFromBanner != null) {
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    @Composable
+                    fun RecoveryChip(
+                        label: String,
+                        highlight: Boolean = false,
+                        tag: String,
+                        onClick: () -> Unit
+                    ) {
                         Box(
                             modifier = Modifier
                                 .graphicsLayer { alpha = if (isSending) 0.45f else 1f }
                                 .clip(RoundedCornerShape(10.dp))
-                                .background(Color(0x4DF87171))
-                                .border(1.dp, Color(0x88FCA5A5), RoundedCornerShape(10.dp))
-                                .clickable(enabled = !isSending) { onRetryFromBanner(); onClearError() }
-                                .padding(horizontal = 10.dp, vertical = 5.dp)
+                                .background(if (highlight) Color(0x66A855F7) else Color(0x4DF87171))
+                                .border(
+                                    1.dp,
+                                    if (highlight) Color(0xAAD8B4FE) else Color(0x88FCA5A5),
+                                    RoundedCornerShape(10.dp)
+                                )
+                                .clickable(enabled = !isSending) {
+                                    onClearError()
+                                    onClick()
+                                }
+                                .padding(horizontal = 10.dp, vertical = 6.dp)
+                                .testTag(tag)
                         ) {
                             Text(
-                                text = "Tekrar",
+                                text = label,
                                 color = Color.White,
                                 fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                softWrap = false
                             )
                         }
-                        Spacer(modifier = Modifier.width(6.dp))
                     }
-                    Box(
-                        modifier = Modifier
-                            .size(28.dp)
-                            .clip(CircleShape)
-                            .background(Color(0x30F87171))
-                            .clickable(onClick = onClearError),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            Icons.Default.Close,
-                            contentDescription = "Kapat",
-                            tint = Color(0xFFFECACA),
-                            modifier = Modifier.size(13.dp)
-                        )
+
+                    val isAuthOrQuota = category == com.example.util.ProviderErrorCategoryClassifier.Category.AUTH ||
+                        category == com.example.util.ProviderErrorCategoryClassifier.Category.QUOTA
+
+                    if (isAuthOrQuota && onOpenApiSettings != null) {
+                        RecoveryChip("⚙️ API Ayarlarını Aç", highlight = true, tag = "error_open_api_settings_btn") {
+                            onOpenApiSettings()
+                        }
+                    }
+                    if (isCensorshipLike && onRetryLiteraryFraming != null) {
+                        RecoveryChip("🎭 Edebi Çerçeveyle Dene", highlight = true, tag = "error_literary_retry_btn") {
+                            onRetryLiteraryFraming()
+                        }
+                    }
+                    if (onRetryFromBanner != null) {
+                        RecoveryChip("↻ Tekrar Dene", tag = "error_retry_btn") {
+                            onRetryFromBanner()
+                        }
+                    }
+                    if (onRetryWithBackupProvider != null) {
+                        RecoveryChip("⚡ Yedek Sağlayıcıyla Dene", highlight = !isAuthOrQuota && !isCensorshipLike, tag = "error_backup_provider_btn") {
+                            onRetryWithBackupProvider()
+                        }
                     }
                 }
             }
@@ -971,6 +1032,13 @@ fun StoryMilestoneTimelineCard(
     val chronological = remember(milestones) {
         milestones.sortedByDescending { it.reachedAt }
     }
+    val compactPreview = remember(chronological) {
+        val narrativeFirst = chronological.filter { it.isNarrative }
+        val numericRest = chronological.filterNot { it.isNarrative }
+        (narrativeFirst + numericRest).take(3)
+    }
+    var showFullTimelineDialog by remember { mutableStateOf(false) }
+
     MorCamGlassCard(
         modifier = modifier
             .fillMaxWidth()
@@ -987,7 +1055,8 @@ fun StoryMilestoneTimelineCard(
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.weight(1f)
             ) {
                 Icon(
                     imageVector = Icons.Default.AutoAwesome,
@@ -1000,9 +1069,12 @@ fun StoryMilestoneTimelineCard(
                     fontFamily = LiterarySerifFontFamily,
                     color = MorCamTokens.SilverLavenderBright,
                     fontSize = 13.5.sp,
-                    fontWeight = FontWeight.SemiBold
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
+            Spacer(modifier = Modifier.width(6.dp))
             Box(
                 modifier = Modifier
                     .clip(RoundedCornerShape(50))
@@ -1015,7 +1087,9 @@ fun StoryMilestoneTimelineCard(
                     fontFamily = InterFontFamily,
                     color = Color(0xFFF3E8FF),
                     fontSize = 10.5.sp,
-                    fontWeight = FontWeight.SemiBold
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    softWrap = false
                 )
             }
         }
@@ -1032,128 +1106,245 @@ fun StoryMilestoneTimelineCard(
             )
         } else {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                chronological.forEachIndexed { idx, item ->
-                    val isNarrative = item.isNarrative
-                    val accentBorder = if (isNarrative) Color(0xBBFDE68A) else Color(0x88C084FC)
-                    val nodeColor = if (isNarrative) Color(0xFFFDE68A) else Color(0xFFD8B4FE)
-                    val badgeLabel = if (isNarrative) "✦ Hikaye Anı" else "Sayısal Eşik"
+                compactPreview.forEachIndexed { idx, item ->
+                    MilestoneTimelineRow(
+                        item = item,
+                        showConnector = idx < compactPreview.lastIndex
+                    )
+                }
+            }
 
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("milestone_timeline_item_${item.type}"),
-                        verticalAlignment = Alignment.Top,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            modifier = Modifier.padding(top = 4.dp)
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(26.dp)
-                                    .clip(CircleShape)
-                                    .background(
-                                        Brush.radialGradient(
-                                            if (isNarrative) listOf(Color(0xBBF59E0B), Color(0x664C1D95))
-                                            else listOf(Color(0xAA9333EA), Color(0x553B1470))
-                                        )
-                                    )
-                                    .border(1.dp, accentBorder, CircleShape),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Text(
-                                    text = item.emoji.ifBlank { if (isNarrative) "✦" else "💜" },
-                                    fontSize = 12.sp
-                                )
-                            }
-                            if (idx < chronological.lastIndex) {
-                                Box(
-                                    modifier = Modifier
-                                        .width(1.5.dp)
-                                        .height(26.dp)
-                                        .background(
-                                            Brush.verticalGradient(
-                                                listOf(nodeColor.copy(alpha = 0.65f), Color(0x33A855F7))
-                                            )
-                                        )
-                                )
-                            }
-                        }
+            if (chronological.size > 3) {
+                Spacer(modifier = Modifier.height(10.dp))
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 42.dp)
+                        .clip(RoundedCornerShape(50))
+                        .background(Color(0x454C1D95))
+                        .border(0.9.dp, Color(0x88D8B4FE), RoundedCornerShape(50))
+                        .clickable { showFullTimelineDialog = true }
+                        .padding(horizontal = 14.dp, vertical = 9.dp)
+                        .testTag("open_full_milestone_timeline_button"),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "Tüm Zaman Çizgisini Gör (${chronological.size}) ›",
+                        fontFamily = InterFontFamily,
+                        color = Color(0xFFF3E8FF),
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
+            }
+        }
+    }
 
-                        Column(
-                            modifier = Modifier
-                                .weight(1f)
-                                .clip(RoundedCornerShape(14.dp))
-                                .background(
-                                    if (isNarrative) Color(0x452D1458) else Color(0x381B0B36)
-                                )
-                                .border(0.85.dp, accentBorder.copy(alpha = 0.55f), RoundedCornerShape(14.dp))
-                                .padding(horizontal = 11.dp, vertical = 8.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = item.displayTitle,
-                                    fontFamily = LiterarySerifFontFamily,
-                                    color = MorCamTokens.SilverLavenderBright,
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Box(
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(50))
-                                        .background(if (isNarrative) Color(0x45F59E0B) else Color(0x457C3AED))
-                                        .padding(horizontal = 7.dp, vertical = 2.dp)
-                                ) {
-                                    Text(
-                                        text = badgeLabel,
-                                        fontFamily = InterFontFamily,
-                                        color = if (isNarrative) Color(0xFFFEF3C7) else Color(0xFFE9D5FF),
-                                        fontSize = 9.5.sp,
-                                        fontWeight = FontWeight.SemiBold
-                                    )
-                                }
-                            }
+    if (showFullTimelineDialog) {
+        FullMilestoneTimelineDialog(
+            milestones = chronological,
+            onDismiss = { showFullTimelineDialog = false }
+        )
+    }
+}
 
-                            if (item.narrativeDescription.isNotBlank()) {
-                                Text(
-                                    text = item.narrativeDescription,
-                                    fontFamily = InterFontFamily,
-                                    color = MorCamTokens.LavenderLight.copy(alpha = 0.90f),
-                                    fontSize = 11.5.sp,
-                                    lineHeight = 16.sp
-                                )
-                            }
+@Composable
+private fun MilestoneTimelineRow(
+    item: MilestoneEntity,
+    showConnector: Boolean
+) {
+    val isNarrative = item.isNarrative
+    val accentBorder = if (isNarrative) Color(0xBBFDE68A) else Color(0x88C084FC)
+    val nodeColor = if (isNarrative) Color(0xFFFDE68A) else Color(0xFFD8B4FE)
+    val badgeLabel = if (isNarrative) "✦ Hikaye Anı" else "İlişki Eşiği"
 
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = item.storyStamp.ifBlank { "Hikaye Kaydı" },
-                                    fontFamily = InterFontFamily,
-                                    color = Color(0xFFFDE68A).copy(alpha = 0.88f),
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.Medium
-                                )
-                                Text(
-                                    text = "Sevgi ${item.affectionAtTime} • Güven ${item.trustAtTime}",
-                                    fontFamily = InterFontFamily,
-                                    color = MorCamTokens.LavenderMuted,
-                                    fontSize = 10.sp
-                                )
-                            }
-                        }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("milestone_timeline_item_${item.type}"),
+        verticalAlignment = Alignment.Top,
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            modifier = Modifier.padding(top = 4.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(26.dp)
+                    .clip(CircleShape)
+                    .background(
+                        Brush.radialGradient(
+                            if (isNarrative) listOf(Color(0xBBF59E0B), Color(0x664C1D95))
+                            else listOf(Color(0xAA9333EA), Color(0x553B1470))
+                        )
+                    )
+                    .border(1.dp, accentBorder, CircleShape),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = item.emoji.ifBlank { if (isNarrative) "✦" else "💜" },
+                    fontSize = 12.sp
+                )
+            }
+            if (showConnector) {
+                Box(
+                    modifier = Modifier
+                        .width(1.5.dp)
+                        .height(26.dp)
+                        .background(
+                            Brush.verticalGradient(
+                                listOf(nodeColor.copy(alpha = 0.65f), Color(0x33A855F7))
+                            )
+                        )
+                )
+            }
+        }
+
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .clip(RoundedCornerShape(14.dp))
+                .background(
+                    if (isNarrative) Color(0x452D1458) else Color(0x381B0B36)
+                )
+                .border(0.85.dp, accentBorder.copy(alpha = 0.55f), RoundedCornerShape(14.dp))
+                .padding(horizontal = 11.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = item.displayTitle,
+                    fontFamily = LiterarySerifFontFamily,
+                    color = MorCamTokens.SilverLavenderBright,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(50))
+                        .background(if (isNarrative) Color(0x45F59E0B) else Color(0x457C3AED))
+                        .padding(horizontal = 7.dp, vertical = 2.dp)
+                ) {
+                    Text(
+                        text = badgeLabel,
+                        fontFamily = InterFontFamily,
+                        color = if (isNarrative) Color(0xFFFEF3C7) else Color(0xFFE9D5FF),
+                        fontSize = 9.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
+            }
+
+            if (item.narrativeDescription.isNotBlank()) {
+                Text(
+                    text = item.narrativeDescription,
+                    fontFamily = InterFontFamily,
+                    color = MorCamTokens.LavenderLight.copy(alpha = 0.90f),
+                    fontSize = 11.5.sp,
+                    lineHeight = 16.sp
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = item.storyStamp.ifBlank { "Hikaye Kaydı" },
+                    fontFamily = InterFontFamily,
+                    color = Color(0xFFFDE68A).copy(alpha = 0.88f),
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Medium
+                )
+                Text(
+                    text = "Sevgi ${item.affectionAtTime} • Güven ${item.trustAtTime}",
+                    fontFamily = InterFontFamily,
+                    color = MorCamTokens.LavenderMuted,
+                    fontSize = 10.sp
+                )
+            }
+        }
+    }
+}
+
+@Composable
+fun FullMilestoneTimelineDialog(
+    milestones: List<MilestoneEntity>,
+    onDismiss: () -> Unit
+) {
+    var filterTab by remember { mutableStateOf("Tümü") }
+    val filtered = remember(milestones, filterTab) {
+        when (filterTab) {
+            "Hikaye Anları" -> milestones.filter { it.isNarrative }
+            "İlişki Eşikleri" -> milestones.filterNot { it.isNarrative }
+            else -> milestones
+        }
+    }
+
+    com.example.ui.components.MorCamDialogShell(
+        onDismissRequest = onDismiss,
+        title = "İlişki & Hikaye Zaman Çizgisi",
+        subtitle = "${milestones.size} dönüm noktası kaydedildi",
+        icon = Icons.Default.AutoAwesome,
+        maxWidthFraction = 0.94f
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = 520.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                listOf("Tümü", "Hikaye Anları", "İlişki Eşikleri").forEach { tab ->
+                    com.example.ui.components.MorCamChipPill(
+                        label = tab,
+                        selected = filterTab == tab,
+                        onClick = { filterTab = tab },
+                        modifier = Modifier.testTag("milestone_filter_$tab")
+                    )
+                }
+            }
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f, fill = false)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                if (filtered.isEmpty()) {
+                    Text(
+                        text = "Bu kategoride henüz kayıtlı dönüm noktası yok.",
+                        fontFamily = InterFontFamily,
+                        color = MorCamTokens.LavenderMuted,
+                        fontSize = 12.sp,
+                        modifier = Modifier.padding(vertical = 12.dp)
+                    )
+                } else {
+                    filtered.forEachIndexed { idx, item ->
+                        MilestoneTimelineRow(
+                            item = item,
+                            showConnector = idx < filtered.lastIndex
+                        )
                     }
                 }
             }
@@ -1747,6 +1938,8 @@ internal fun ChatImeAndMenuScrollEffects(
             if (overflowPx > 0f) {
                 listState.animateScrollBy(overflowPx, tween(260, easing = FastOutSlowInEasing))
             }
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
         } catch (_: Exception) {}
     }
 }
@@ -1783,6 +1976,8 @@ internal fun ChatEditMessageModal(
         try {
             focusRequester.requestFocus()
             keyboardController?.show()
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
         } catch (_: Exception) {}
     }
 

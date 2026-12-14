@@ -1101,8 +1101,14 @@ class MemoryVaultCoordinator(
             try { messageDao.getMessagesForBotList(botId).size } catch (ce: CancellationException) { throw ce } catch (_: Exception) { 0 }
         }
 
+        val botSnapshot = try { botDao.getBotById(botId) } catch (ce: CancellationException) { throw ce } catch (_: Exception) { null }
+        val resolvedPov = resolveSafeLivingMemoryPov(
+            rawPov = povCharacter,
+            bot = botSnapshot,
+            fallbackHintText = "$cleanTitle $cleanNarrative"
+        )
         val encoded = LivingMemoryCodec.encode(
-            povCharacter = povCharacter,
+            povCharacter = resolvedPov,
             title = cleanTitle,
             emotionTag = cleanEmotion,
             salience = salience,
@@ -1112,7 +1118,7 @@ class MemoryVaultCoordinator(
         val searchable = LivingMemoryCodec.toSearchableText(encoded)
         val embeddingVec = MemoryEngine.computeTurkishFeatureEmbedding(searchable)
         val newImportance = (salience * 10).coerceIn(70, 100)
-        val normPov = TurkishTextAnalyzer.normalize(povCharacter)
+        val normPov = TurkishTextAnalyzer.normalize(resolvedPov)
 
         for (existing in activeEvents) {
             val exParsed = LivingMemoryCodec.parse(existing.description, existing.importanceScore)
@@ -1142,7 +1148,7 @@ class MemoryVaultCoordinator(
                 } catch (_: Exception) {}
                 val upgradedImportance = maxOf(existing.importanceScore, newImportance)
                 val enrichedEncoded = LivingMemoryCodec.encode(
-                    povCharacter = povCharacter,
+                    povCharacter = resolvedPov,
                     title = cleanTitle.ifBlank { exParsed.title },
                     emotionTag = cleanEmotion.ifBlank { exParsed.emotionTag },
                     salience = (upgradedImportance / 10).coerceIn(LivingMemoryPolicy.MIN_SALIENCE, 10),
@@ -1248,6 +1254,70 @@ class MemoryVaultCoordinator(
         true
     }
 
+    /**
+     * Prevents universe names (e.g. "Nevermore Akademisi"), generic narrator tokens, or blank strings
+     * from becoming the POV character of a Living Memory. In universe mode, resolves to an active
+     * in-scene confirmed cast member or key character (or userChar as last resort).
+     */
+    private suspend fun resolveSafeLivingMemoryPov(
+        rawPov: String,
+        bot: BotEntity?,
+        fallbackHintText: String
+    ): String {
+        val cleaned = rawPov.trim().trimEnd('\'', '’')
+        if (bot == null) return cleaned.ifBlank { "Karakter" }
+        val isUniverse = bot.mode == "universe"
+        val trLocale = java.util.Locale.forLanguageTag("tr-TR")
+        val normCleaned = cleaned.lowercase(trLocale)
+        val normUniverse = bot.universeName.trim().lowercase(trLocale)
+        val normAiName = bot.aiName.trim().lowercase(trLocale)
+
+        val isGenericOrUniverse = cleaned.isBlank() ||
+            normCleaned in setOf("evren", "dünya", "dunya", "hikaye", "hikâye", "anlatıcı", "anlatici", "narrator", "sistem", "karakter") ||
+            (isUniverse && normUniverse.isNotBlank() && (normCleaned == normUniverse || normCleaned.contains(normUniverse) || normUniverse.contains(normCleaned))) ||
+            (isUniverse && normAiName.isNotBlank() && normCleaned == normAiName && normAiName == normUniverse)
+
+        if (!isGenericOrUniverse) return cleaned
+
+        if (!isUniverse) {
+            return bot.aiName.trim().ifBlank { bot.userCharName.trim().ifBlank { "Karakter" } }
+        }
+
+        val normHint = fallbackHintText.lowercase(trLocale)
+        val confirmedCast = try {
+            db.castMemberDao().getConfirmedCastMembersForBot(bot.id)
+                .map { it.name.trim() }
+                .filter { it.isNotBlank() && !it.equals(bot.universeName.trim(), ignoreCase = true) }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Exception) {
+            emptyList()
+        }
+
+        val keyChars = buildList {
+            if (bot.keyCharactersJson.isNotBlank() && bot.keyCharactersJson.trim() != "[]") {
+                try {
+                    val arr = org.json.JSONArray(bot.keyCharactersJson)
+                    for (i in 0 until arr.length()) {
+                        val name = arr.optJSONObject(i)?.optString("name", "")?.trim().orEmpty()
+                        if (name.isNotBlank() && !name.equals(bot.universeName.trim(), ignoreCase = true)) {
+                            add(name)
+                        }
+                    }
+                } catch (_: Exception) {}
+            }
+        }
+
+        val candidates = (confirmedCast + keyChars).distinctBy { it.lowercase(trLocale) }
+        val mentioned = candidates.firstOrNull { candidate ->
+            val firstWord = candidate.lowercase(trLocale).split(" ").firstOrNull().orEmpty()
+            firstWord.length >= 2 && normHint.contains(firstWord)
+        }
+        return mentioned
+            ?: candidates.firstOrNull()
+            ?: bot.userCharName.trim().ifBlank { "Karakter" }
+    }
+
     // ── Channel B Post-Turn AI Memory Curator & Coalesced Queue ───────────────
 
     suspend fun extractAndCommitTurnMemories(
@@ -1297,6 +1367,19 @@ class MemoryVaultCoordinator(
                 userCharName = userChar,
                 knownNames = knownCastNames.toSet()
             )
+
+        // Live Auto-Cast Layer 1: deterministically score & promote/buffer side characters on every non-OOC turn
+        if (!isOocTurn && shouldCommit()) {
+            try {
+                managers.castMemberManager.detectAndRegisterCastMembers(
+                    botId = bot.id,
+                    aiReplyText = latestAiReply,
+                    userQuery = latestUserMsg
+                )
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Exception) {}
+        }
 
         val explicitOverride = !isOocTurn && MemoryEngine.hasExplicitUserOverrideIntent(latestUserMsg)
         val shouldExtractMem = !isOocTurn && (explicitOverride || MemoryEngine.shouldExtractMemoriesForTurn(latestUserMsg, latestAiReply, isOocMeta = isOocTurn))
@@ -1757,10 +1840,14 @@ $aiChar: ${latestAiReply.take(850)}
             ?: jsonObj.optJSONObject("ani")
         if (memObj != null) {
             try {
-                val pov = memObj.optString("pov_character", "")
+                val rawPov = memObj.optString("pov_character", "")
                     .ifBlank { memObj.optString("pov", "") }
                     .trim()
-                    .ifBlank { aiChar }
+                val pov = resolveSafeLivingMemoryPov(
+                    rawPov = rawPov,
+                    bot = bot,
+                    fallbackHintText = "$latestAiReply $latestUserMsg"
+                )
                 var title = memObj.optString("title", "")
                     .ifBlank { memObj.optString("baslik", "") }
                     .trim()

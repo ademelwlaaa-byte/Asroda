@@ -630,6 +630,11 @@ object LivingMemoryPolicy {
             )
         }
 
+        // First-4-message exemption: allow early landmark/emotional turns to register a Living Memory immediately
+        if (currentMessageCount in 1..4) {
+            return GateDecision(allowed = true, reason = "İlk sahne istisnası")
+        }
+
         val isLandmark = salience >= LANDMARK_SALIENCE
         val requiredMsgGap = if (isLandmark) MIN_MESSAGE_GAP_LANDMARK else MIN_MESSAGE_GAP_STANDARD
 
@@ -1329,6 +1334,84 @@ object MemoryEngine {
         if (fact.userCorrected) return true
         val meta = MemoryLifecycleCodec.parse(fact.confidence)
         return meta.tier != MemoryTier.EPHEMERAL
+    }
+
+    private val HUMANIZED_KEY_MAP = mapOf(
+        "current_location" to "Güncel Konum",
+        "location" to "Konum",
+        "residence" to "İkamet",
+        "favorite_drink" to "Favori İçecek",
+        "favorite_food" to "Favori Yemek",
+        "favorite_color" to "Favori Renk",
+        "power_ability" to "Güç / Yetenek",
+        "ability" to "Yetenek",
+        "relationship_status" to "İlişki Durumu",
+        "relationship" to "İlişki",
+        "marital_status" to "Medeni Durum",
+        "outfit_appearance" to "Kıyafet / Görünüm",
+        "current_mood_state" to "Güncel Ruh Hali",
+        "health_injury" to "Sağlık / Yaralanma",
+        "mission_plan" to "Görev / Plan",
+        "profession" to "Meslek / Unvan",
+        "trust_state" to "Güven Durumu",
+        "allergy_phobia" to "Alerji / Fobi",
+        "secret" to "Gizli Sır",
+        "promise" to "Verilen Söz",
+        "age" to "Yaş",
+        "hobby" to "Hobi",
+        "nickname" to "Takma Ad",
+        "fear" to "Korku",
+        "goal" to "Hedef",
+        "memory_note" to "Bellek Notu"
+    )
+
+    /**
+     * Converts raw snake_case or English technical keys into clean, readable Turkish Title-Case labels
+     * so users never see raw machine identifiers in Neural Vault or memory badges.
+     */
+    fun humanizeTurkishTitle(rawKey: String): String {
+        val trimmed = rawKey.trim()
+        if (trimmed.isBlank()) return "Kayıt"
+        val trLocale = java.util.Locale.forLanguageTag("tr-TR")
+        val normalized = trimmed.lowercase(java.util.Locale.ROOT).replace(Regex("[\\s\\-]+"), "_")
+        HUMANIZED_KEY_MAP[normalized]?.let { return it }
+        val spaced = trimmed
+            .replace('_', ' ')
+            .replace(Regex("([a-zçğıöşü])([A-ZÇĞİÖŞÜ])"), "$1 $2")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        return spaced.split(" ")
+            .filter { it.isNotBlank() }
+            .joinToString(" ") { word ->
+                word.lowercase(trLocale).replaceFirstChar { ch ->
+                    ch.titlecase(trLocale)
+                }
+            }
+            .ifBlank { "Kayıt" }
+    }
+
+    /**
+     * Formats Turkish proper-noun genitive suffix with vowel harmony and buffer consonant 'n':
+     * e.g. "Marie" -> "Marie'nin", "Aiden" -> "Aiden'ın", "Enid" -> "Enid'in",
+     * "Öykü" -> "Öykü'nün", "Batu" -> "Batu'nun".
+     */
+    fun formatTurkishGenitive(name: String): String {
+        val clean = name.trim().trimEnd('\'', '’')
+        if (clean.isBlank()) return "Karakterin"
+        val trLocale = java.util.Locale.forLanguageTag("tr-TR")
+        val lower = clean.lowercase(trLocale)
+        val vowels = "aeıioöuü"
+        val lastChar = lower.last()
+        val endsWithVowel = lastChar in vowels
+        val lastVowel = lower.lastOrNull { it in vowels } ?: 'e'
+        val suffix = when (lastVowel) {
+            'a', 'ı' -> if (endsWithVowel) "nın" else "ın"
+            'e', 'i' -> if (endsWithVowel) "nin" else "in"
+            'o', 'u' -> if (endsWithVowel) "nun" else "un"
+            'ö', 'ü' -> if (endsWithVowel) "nün" else "ün"
+            else -> if (endsWithVowel) "nin" else "in"
+        }
+        return "$clean'$suffix"
     }
 
     /**

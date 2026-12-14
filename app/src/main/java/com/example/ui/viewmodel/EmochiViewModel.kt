@@ -696,6 +696,7 @@ class EmochiViewModel @JvmOverloads constructor(
     private val ttsManager = com.example.util.ChatTtsManager(application)
     val isSpeaking: StateFlow<Boolean> = ttsManager.isSpeaking
     val speakingMessageId: StateFlow<String?> = ttsManager.speakingMessageId
+    val ttsPlaybackState: StateFlow<com.example.util.ChatTtsManager.TtsPlaybackState> = ttsManager.playbackState
     val availableTtsVoices: StateFlow<List<com.example.util.ChatTtsManager.TtsVoiceOption>> = ttsManager.availableVoices
     val isTurkishVoiceMissing: StateFlow<Boolean> = ttsManager.isTurkishVoiceMissing
 
@@ -720,9 +721,15 @@ class EmochiViewModel @JvmOverloads constructor(
         pitch: Float? = null,
         emotionState: com.example.data.local.EmotionState? = null
     ) {
-        if (ttsManager.speakingMessageId.value == messageId && ttsManager.isSpeaking.value) {
-            ttsManager.stop()
-            return
+        if (ttsManager.speakingMessageId.value == messageId) {
+            if (ttsManager.playbackState.value.isPaused) {
+                ttsManager.resume()
+                return
+            }
+            if (ttsManager.isSpeaking.value) {
+                ttsManager.stop()
+                return
+            }
         }
         val settings = userSettings.value
         val effSpeed = speed ?: settings?.ttsSpeed ?: 1.0f
@@ -765,6 +772,14 @@ class EmochiViewModel @JvmOverloads constructor(
         ttsManager.refreshVoices()
     }
 
+    fun toggleTtsPauseResume() {
+        ttsManager.togglePauseResume()
+    }
+
+    fun cycleTtsSpeechRate(): Float {
+        return ttsManager.cycleSpeechRate()
+    }
+
     fun stopSpeaking() {
         ttsManager.stop()
     }
@@ -787,11 +802,81 @@ class EmochiViewModel @JvmOverloads constructor(
         _uiState.value = UiState.Menu
     }
 
+    private val _pendingWizardImportUrl = MutableStateFlow<String?>(null)
+    val pendingWizardImportUrl: StateFlow<String?> = _pendingWizardImportUrl.asStateFlow()
+
     fun startWizard() {
         stopSpeaking()
         _globalErrorMessage.value = null
         setActiveBotId(null)
         _uiState.value = UiState.SetupWizard
+    }
+
+    fun openWizardWithImportUrl(url: String) {
+        val clean = url.trim()
+        if (clean.isBlank()) return
+        _pendingWizardImportUrl.value = clean
+        startWizard()
+    }
+
+    fun consumePendingWizardImportUrl() {
+        _pendingWizardImportUrl.value = null
+    }
+
+    suspend fun enrichImportedBotDraftWithAi(
+        extracted: com.example.util.BotLinkImporter.ExtractedBotProfile
+    ): com.example.util.BotLinkImporter.ImportedBotDraft? {
+        val settings = userSettings.value ?: return null
+        val sourceText = buildString {
+            if (extracted.title.isNotBlank()) append("Başlık: ${extracted.title}\n")
+            if (extracted.description.isNotBlank()) append("Açıklama: ${extracted.description}\n")
+            if (extracted.personality.isNotBlank()) append("Kişilik: ${extracted.personality}\n")
+            if (extracted.scenario.isNotBlank()) append("Senaryo: ${extracted.scenario}\n")
+            if (extracted.greeting.isNotBlank()) append("Karşılama: ${extracted.greeting}\n")
+        }.trim()
+        if (sourceText.isBlank()) return null
+
+        val systemPrompt = """
+            Sen Asroda rol yapma karakter editörüsün. Verilen yabancı/ham web karakter bilgisini doğal, akıcı ve edebi TÜRKÇE bir karakter kartı taslağına dönüştür.
+            SADECE geçerli bir JSON nesnesi döndür (kod bloğu veya ek açıklama ekleme):
+            {"name":"Karakter Adı","personality":"Kişilik, konuşma tarzı ve geçmiş özeti (Türkçe)","scenario":"Başlangıç sahnesi ve ortam (Türkçe)","openingMessage":"Karakterin *aksiyon* ve \"diyalog\" içeren ilk açılış mesajı (Türkçe)"}
+        """.trimIndent()
+
+        val rawReply = try {
+            repository.callUtilityLlm(
+                settings = settings,
+                systemPrompt = systemPrompt,
+                userMessage = sourceText.take(2_800),
+                botId = "link_import",
+                maxTokens = 700,
+                timeoutMs = 14_000L
+            )
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
+        } catch (_: Exception) {
+            return null
+        }
+
+        val start = rawReply.indexOf('{')
+        val end = rawReply.lastIndexOf('}')
+        if (start < 0 || end <= start) return null
+        return try {
+            val obj = org.json.JSONObject(rawReply.substring(start, end + 1))
+            val name = obj.optString("name", "").trim()
+            if (name.isBlank()) return null
+            com.example.util.BotLinkImporter.ImportedBotDraft(
+                name = name.take(60),
+                personality = obj.optString("personality", "").trim().take(2_500),
+                scenario = obj.optString("scenario", "").trim().take(1_800),
+                openingMessage = obj.optString("openingMessage", "").trim().take(1_500),
+                avatarUrl = "",
+                sourceUrl = extracted.sourceUrl,
+                usedAiEnrichment = true,
+                blockedOrProtected = extracted.blockedOrProtected
+            )
+        } catch (_: Exception) {
+            null
+        }
     }
 
     fun openBot(botId: String) {
@@ -1209,12 +1294,33 @@ class EmochiViewModel @JvmOverloads constructor(
         )
     }
 
+    val incompleteMessageIds: StateFlow<Set<String>> = generationManager.incompleteMessageIds
+
     fun retryMessage(msgId: String) {
         val botId = _activeBotId.value ?: return
         if (generationManager.isBotSending(botId) || _isSwitchingVersion.value) return
         generationManager.retryMessage(
             botId = botId,
             msgId = msgId,
+            botNameHint = currentBotNameHint(botId)
+        )
+    }
+
+    fun completeTruncatedMessage(msgId: String) {
+        val botId = _activeBotId.value ?: return
+        if (generationManager.isBotSending(botId) || _isSwitchingVersion.value) return
+        generationManager.completeTruncatedMessage(
+            botId = botId,
+            msgId = msgId,
+            botNameHint = currentBotNameHint(botId)
+        )
+    }
+
+    fun retryWithBackupProvider() {
+        val botId = _activeBotId.value ?: return
+        if (generationManager.isBotSending(botId) || _isSwitchingVersion.value) return
+        generationManager.retryWithBackupProvider(
+            botId = botId,
             botNameHint = currentBotNameHint(botId)
         )
     }
@@ -1990,6 +2096,108 @@ class EmochiViewModel @JvmOverloads constructor(
         viewModelScope.launch {
             repository.deleteAllAutoMemories(botId)
             _archivedMemories.value = repository.getArchivedMemories(botId)
+        }
+    }
+
+    fun pinMessageSnippetToVault(
+        botId: String,
+        subject: String,
+        title: String,
+        snippet: String,
+        onComplete: ((Boolean) -> Unit)? = null
+    ) {
+        viewModelScope.launch {
+            val cleanSnippet = com.example.util.ResponseSanitizer
+                .stripAllInternalProtocolBlocks(snippet)
+                .trim()
+                .take(420)
+            if (cleanSnippet.isBlank()) {
+                onComplete?.invoke(false)
+                return@launch
+            }
+            val cleanSubject = subject.trim().ifBlank { "Hikâye" }.take(60)
+            val cleanKey = title.trim().ifBlank { "Sabitlenen Sahne Notu" }.take(80)
+            val success = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                try {
+                    val now = System.currentTimeMillis()
+                    val encodedConfidence = com.example.data.repository.MemoryLifecycleCodec.withPromotedCore("certain")
+                    val fact = com.example.data.local.MemoryFactEntity(
+                        id = 0L,
+                        botId = botId,
+                        subject = cleanSubject,
+                        key = cleanKey,
+                        value = cleanSnippet,
+                        confidence = encodedConfidence,
+                        lastConfirmedAt = now,
+                        userCorrected = true,
+                        supersededBy = null,
+                        isBotSaved = false,
+                        embeddingJson = ""
+                    )
+                    repository.memoryFactDao.insertFact(fact)
+                    repository.invalidateMemoryCaches(botId)
+                    true
+                } catch (ce: kotlinx.coroutines.CancellationException) {
+                    throw ce
+                } catch (_: Exception) {
+                    false
+                }
+            }
+            onComplete?.invoke(success)
+        }
+    }
+
+    fun quickAddLorebookEntryForBot(
+        botId: String,
+        botName: String,
+        title: String,
+        keywords: String,
+        content: String,
+        onComplete: ((Boolean) -> Unit)? = null
+    ) {
+        viewModelScope.launch {
+            val cleanTitle = title.trim().take(80)
+            val cleanContent = com.example.util.ResponseSanitizer
+                .stripAllInternalProtocolBlocks(content)
+                .trim()
+                .take(800)
+            if (cleanTitle.isBlank() || cleanContent.isBlank()) {
+                onComplete?.invoke(false)
+                return@launch
+            }
+            val success = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                try {
+                    val linkedBookIds = repository.lorebookDao.getLinkedLorebookIds(botId)
+                    val targetBookId = linkedBookIds.firstOrNull() ?: run {
+                        val newBook = com.example.data.local.LorebookEntity(
+                            name = "${botName.trim().ifBlank { "Evren" }} Ansiklopedisi",
+                            description = "Sohbetten hızlı kaydedilen evren notları"
+                        )
+                        repository.upsertLorebook(newBook)
+                        repository.setLorebookLinkedToBot(botId, newBook.id, true)
+                        newBook.id
+                    }
+                    val cleanKeywords = keywords.trim().ifBlank { cleanTitle }
+                    repository.upsertLorebookEntry(
+                        com.example.data.local.LorebookEntryEntity(
+                            lorebookId = targetBookId,
+                            title = cleanTitle,
+                            keywords = cleanKeywords,
+                            content = cleanContent,
+                            category = "sahne",
+                            priority = 7,
+                            isConstant = false,
+                            isEnabled = true
+                        )
+                    )
+                    true
+                } catch (ce: kotlinx.coroutines.CancellationException) {
+                    throw ce
+                } catch (_: Exception) {
+                    false
+                }
+            }
+            onComplete?.invoke(success)
         }
     }
 

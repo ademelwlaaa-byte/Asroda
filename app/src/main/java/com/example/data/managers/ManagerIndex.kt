@@ -18,7 +18,8 @@ class ManagerIndex(
         castMemberDao = db.castMemberDao(),
         emotionDao = db.characterEmotionDao(),
         botDao = db.botDao(),
-        worldStateManager = worldStateManager
+        worldStateManager = worldStateManager,
+        memoryCheckpointDao = db.memoryCheckpointDao()
     )
 
     val emotionEngineManager = EmotionEngineManager(

@@ -242,20 +242,82 @@ object SseStreamParser {
         var line: String?
         var sawDataPrefix = false
         val nonSseJsonPreview = StringBuilder()
+        val dataBuffer = StringBuilder()
+
+        suspend fun flushDataBuffer(): Boolean {
+            if (dataBuffer.isEmpty()) return false
+            val payload = dataBuffer.toString().trim()
+            dataBuffer.setLength(0)
+            if (payload.isEmpty()) return false
+            val chunk = parseSseLine("data: $payload", format) ?: return false
+            onChunk(chunk)
+            return chunk.isDone
+        }
+
         while (reader.readLine().also { line = it } != null) {
             currentCoroutineContext().ensureActive()
-            val trimmed = line!!.trim()
+            val raw = line!!
+            val trimmed = raw.trim()
+
+            if (trimmed.isEmpty()) {
+                if (flushDataBuffer()) return
+                continue
+            }
+
             if (trimmed.startsWith("data:")) {
                 sawDataPrefix = true
-            } else if (!sawDataPrefix && trimmed.isNotEmpty() && !trimmed.startsWith(":") && !trimmed.startsWith("event:")) {
+                val piece = trimmed.removePrefix("data:").trim()
+                if (piece == "[DONE]") {
+                    if (flushDataBuffer()) return
+                    onChunk(StreamChunk(token = "", isDone = true))
+                    return
+                }
+                if (dataBuffer.isEmpty()) {
+                    // Fast path: standard single-line JSON event
+                    val singleChunk = parseSseLine(raw, format)
+                    if (singleChunk != null) {
+                        onChunk(singleChunk)
+                        if (singleChunk.isDone) return
+                    } else if (piece.isNotEmpty()) {
+                        // Possibly multi-line JSON split across consecutive `data:` lines
+                        dataBuffer.append(piece)
+                    }
+                } else {
+                    if (piece.isNotEmpty()) {
+                        dataBuffer.append('\n').append(piece)
+                    }
+                    val combinedChunk = parseSseLine("data: ${dataBuffer.toString().trim()}", format)
+                    if (combinedChunk != null) {
+                        dataBuffer.setLength(0)
+                        onChunk(combinedChunk)
+                        if (combinedChunk.isDone) return
+                    }
+                }
+                continue
+            }
+
+            if (dataBuffer.isNotEmpty() && !trimmed.startsWith(":") && !trimmed.startsWith("event:")) {
+                // Continuation of a raw non-prefixed line inside an event
+                dataBuffer.append('\n').append(trimmed)
+                val combinedChunk = parseSseLine("data: ${dataBuffer.toString().trim()}", format)
+                if (combinedChunk != null) {
+                    dataBuffer.setLength(0)
+                    onChunk(combinedChunk)
+                    if (combinedChunk.isDone) return
+                }
+                continue
+            }
+
+            if (!sawDataPrefix && !trimmed.startsWith(":") && !trimmed.startsWith("event:")) {
                 if (nonSseJsonPreview.length < 2048) {
                     nonSseJsonPreview.append(trimmed)
                 }
             }
-            val chunk = parseSseLine(line!!, format) ?: continue
-            onChunk(chunk)
-            if (chunk.isDone) return
         }
+
+        // EOF: flush any trailing buffered SSE data chunk that arrived without a trailing blank line
+        if (flushDataBuffer()) return
+
         // Some OpenAI/Gemini proxies reply HTTP 200 with plain JSON {"error":{...}} instead of SSE
         if (!sawDataPrefix && nonSseJsonPreview.isNotEmpty()) {
             val preview = nonSseJsonPreview.toString().trim()

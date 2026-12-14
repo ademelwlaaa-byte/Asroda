@@ -462,7 +462,11 @@ fun CharacterEmotionControlModal(
                 allCharTabs.forEach { tabKey ->
                     key(tabKey) {
                         MorCamChipPill(
-                            label = if (tabKey == "main") bot.aiName else tabKey,
+                            label = if (tabKey == "main") {
+                                bot.aiName.ifBlank { bot.universeName.ifBlank { "Ana Karakter" } }
+                            } else {
+                                tabKey
+                            },
                             selected = selectedTab == tabKey,
                             icon = if (tabKey == "main") Icons.Default.AutoAwesome else Icons.Default.Person,
                             onClick = { selectedTab = tabKey }

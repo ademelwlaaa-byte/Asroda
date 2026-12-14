@@ -21,6 +21,7 @@ import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -263,6 +264,9 @@ fun CreateBotWizardScreen(
     baselineAnalysisState: EmochiViewModel.BaselineAnalysisUiState = EmochiViewModel.BaselineAnalysisUiState.Idle,
     isSubmitting: Boolean = false,
     submitError: String? = null,
+    initialImportUrl: String? = null,
+    onConsumeInitialImportUrl: () -> Unit = {},
+    onAiEnrichLinkImport: (suspend (com.example.util.BotLinkImporter.ExtractedBotProfile) -> com.example.util.BotLinkImporter.ImportedBotDraft?)? = null,
     onClearSubmitError: () -> Unit = {},
     onBack: () -> Unit,
     onFinish: (BotEntity, List<SensitiveTriggerEntity>, (Boolean) -> Unit) -> Unit,
@@ -271,64 +275,103 @@ fun CreateBotWizardScreen(
     onCancelBaseline: () -> Unit = {}
 ) {
     val context = LocalContext.current
-    val draftPrefs = remember(context) {
-        context.applicationContext.getSharedPreferences(WIZARD_DRAFT_PREFS, android.content.Context.MODE_PRIVATE)
-    }
+    val initialDraftSnapshot = remember(context) { com.example.util.WizardDraftStore.load(context) }
 
     // Fixed single draftBotId across the entire wizard lifecycle (fixes orphaned triggers bug)
     val draftBotId = rememberSaveable {
-        draftPrefs.getString("draftBotId", null)?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString()
+        initialDraftSnapshot.draftBotId.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString()
     }
 
-    var stepIdx by rememberSaveable { mutableIntStateOf(draftPrefs.getInt("stepIdx", 0).coerceIn(0, 5)) }
-    var mode by rememberSaveable { mutableStateOf(draftPrefs.getString("mode", "personal") ?: "personal") }
-    var aiName by rememberSaveable { mutableStateOf(draftPrefs.getString("aiName", "") ?: "") }
-    var aiPersonality by rememberSaveable { mutableStateOf(draftPrefs.getString("aiPersonality", "") ?: "") }
-    var avatarUrl by rememberSaveable { mutableStateOf(draftPrefs.getString("avatarUrl", "") ?: "") }
-    var pinnedMemory by rememberSaveable { mutableStateOf(draftPrefs.getString("pinnedMemory", "") ?: "") }
-    var scenario by rememberSaveable { mutableStateOf(draftPrefs.getString("scenario", "") ?: "") }
-    var universeName by rememberSaveable { mutableStateOf(draftPrefs.getString("universeName", "") ?: "") }
-    var userCharName by rememberSaveable { mutableStateOf(draftPrefs.getString("userCharName", "") ?: "") }
-    var userCharDesc by rememberSaveable { mutableStateOf(draftPrefs.getString("userCharDesc", "") ?: "") }
-    var openingMessage by rememberSaveable { mutableStateOf(draftPrefs.getString("openingMessage", "") ?: "") }
-    var selectedOpeningTone by rememberSaveable { mutableStateOf(draftPrefs.getString("selectedOpeningTone", "dramatic") ?: "dramatic") }
-    var writingStyle by rememberSaveable { mutableStateOf(draftPrefs.getString("writingStyle", "rp") ?: "rp") }
-    var intensity by rememberSaveable { mutableStateOf(draftPrefs.getString("intensity", "normal") ?: "normal") }
-    var isPublic by rememberSaveable { mutableStateOf(draftPrefs.getBoolean("isPublic", false)) } // Default: Sadece Bana Özel
-    var enableOoc by rememberSaveable { mutableStateOf(draftPrefs.getBoolean("enableOoc", true)) }
-    var isNsfw by rememberSaveable { mutableStateOf(draftPrefs.getBoolean("isNsfw", true)) }
-    var storyStartDate by rememberSaveable { mutableStateOf(draftPrefs.getString("storyStartDate", "") ?: "") }
-    var keyCharactersSerialized by rememberSaveable { mutableStateOf(draftPrefs.getString("keyCharactersSerialized", "[]") ?: "[]") }
+    var stepIdx by rememberSaveable { mutableIntStateOf(initialDraftSnapshot.stepIdx) }
+    var mode by rememberSaveable { mutableStateOf(initialDraftSnapshot.mode) }
+    var aiName by rememberSaveable { mutableStateOf(initialDraftSnapshot.aiName) }
+    var aiPersonality by rememberSaveable { mutableStateOf(initialDraftSnapshot.aiPersonality) }
+    var avatarUrl by rememberSaveable { mutableStateOf(initialDraftSnapshot.avatarUrl) }
+    var pinnedMemory by rememberSaveable { mutableStateOf(initialDraftSnapshot.pinnedMemory) }
+    var scenario by rememberSaveable { mutableStateOf(initialDraftSnapshot.scenario) }
+    var universeName by rememberSaveable { mutableStateOf(initialDraftSnapshot.universeName) }
+    var userCharName by rememberSaveable { mutableStateOf(initialDraftSnapshot.userCharName) }
+    var userCharDesc by rememberSaveable { mutableStateOf(initialDraftSnapshot.userCharDesc) }
+    var openingMessage by rememberSaveable { mutableStateOf(initialDraftSnapshot.openingMessage) }
+    var selectedOpeningTone by rememberSaveable { mutableStateOf(initialDraftSnapshot.selectedOpeningTone) }
+    var writingStyle by rememberSaveable { mutableStateOf(initialDraftSnapshot.writingStyle) }
+    var intensity by rememberSaveable { mutableStateOf(initialDraftSnapshot.intensity) }
+    var isPublic by rememberSaveable { mutableStateOf(initialDraftSnapshot.isPublic) } // Default: Sadece Bana Özel
+    var enableOoc by rememberSaveable { mutableStateOf(initialDraftSnapshot.enableOoc) }
+    var isNsfw by rememberSaveable { mutableStateOf(initialDraftSnapshot.isNsfw) }
+    var storyStartDate by rememberSaveable { mutableStateOf(initialDraftSnapshot.storyStartDate) }
+    var keyCharactersSerialized by rememberSaveable { mutableStateOf(initialDraftSnapshot.keyCharactersSerialized) }
     var showPinnedMemorySection by rememberSaveable { mutableStateOf(false) }
+    var showRestoredDraftBanner by rememberSaveable {
+        mutableStateOf(initialDraftSnapshot.hasMeaningfulContent)
+    }
+    var showLinkImportDialog by remember { mutableStateOf(false) }
+    var linkImportInputUrl by remember { mutableStateOf("") }
+
+    LaunchedEffect(initialImportUrl) {
+        val incoming = initialImportUrl?.trim().orEmpty()
+        if (incoming.isNotBlank()) {
+            linkImportInputUrl = incoming
+            showLinkImportDialog = true
+            onConsumeInitialImportUrl()
+        }
+    }
 
     fun saveWizardDraftToPrefs(flushSync: Boolean = false) {
-        val editor = draftPrefs.edit()
-            .putString("draftBotId", draftBotId)
-            .putInt("stepIdx", stepIdx)
-            .putString("mode", mode)
-            .putString("aiName", aiName)
-            .putString("aiPersonality", aiPersonality)
-            .putString("avatarUrl", avatarUrl)
-            .putString("pinnedMemory", pinnedMemory)
-            .putString("scenario", scenario)
-            .putString("universeName", universeName)
-            .putString("userCharName", userCharName)
-            .putString("userCharDesc", userCharDesc)
-            .putString("openingMessage", openingMessage)
-            .putString("selectedOpeningTone", selectedOpeningTone)
-            .putString("writingStyle", writingStyle)
-            .putString("intensity", intensity)
-            .putBoolean("isPublic", isPublic)
-            .putBoolean("enableOoc", enableOoc)
-            .putBoolean("isNsfw", isNsfw)
-            .putString("storyStartDate", storyStartDate)
-            .putString("keyCharactersSerialized", keyCharactersSerialized)
-        if (flushSync) editor.commit() else editor.apply()
+        com.example.util.WizardDraftStore.save(
+            context = context,
+            snapshot = com.example.util.WizardDraftStore.WizardDraftSnapshot(
+                draftBotId = draftBotId,
+                stepIdx = stepIdx,
+                mode = mode,
+                aiName = aiName,
+                aiPersonality = aiPersonality,
+                avatarUrl = avatarUrl,
+                pinnedMemory = pinnedMemory,
+                scenario = scenario,
+                universeName = universeName,
+                userCharName = userCharName,
+                userCharDesc = userCharDesc,
+                openingMessage = openingMessage,
+                selectedOpeningTone = selectedOpeningTone,
+                writingStyle = writingStyle,
+                intensity = intensity,
+                isPublic = isPublic,
+                enableOoc = enableOoc,
+                isNsfw = isNsfw,
+                storyStartDate = storyStartDate,
+                keyCharactersSerialized = keyCharactersSerialized
+            ),
+            flushSync = flushSync
+        )
     }
 
     fun clearWizardDraftPrefs(flushSync: Boolean = false) {
-        val editor = draftPrefs.edit().clear()
-        if (flushSync) editor.commit() else editor.apply()
+        com.example.util.WizardDraftStore.clear(context, flushSync = flushSync)
+    }
+
+    fun resetAllWizardFields() {
+        clearWizardDraftPrefs(flushSync = true)
+        stepIdx = 0
+        mode = "personal"
+        aiName = ""
+        aiPersonality = ""
+        avatarUrl = ""
+        pinnedMemory = ""
+        scenario = ""
+        universeName = ""
+        userCharName = ""
+        userCharDesc = ""
+        openingMessage = ""
+        selectedOpeningTone = "dramatic"
+        writingStyle = "rp"
+        intensity = "normal"
+        isPublic = false
+        enableOoc = true
+        isNsfw = true
+        storyStartDate = ""
+        keyCharactersSerialized = "[]"
+        showRestoredDraftBanner = false
     }
 
     val keyCharacters = remember(keyCharactersSerialized) {
@@ -883,6 +926,54 @@ fun CreateBotWizardScreen(
                     ) {
                         Spacer(modifier = Modifier.height(topInset + 10.dp))
 
+                        if (showRestoredDraftBanner) {
+                            WizardMorCamSectionCard(
+                                frostedBackdrop = frostedBackdrop,
+                                scrollSync = 0
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = "✦ Kaydedilmiş Taslak Yüklendi",
+                                            fontFamily = InterFontFamily,
+                                            color = Color(0xFFF3E8FF),
+                                            fontSize = 12.5.sp,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                        Text(
+                                            text = "Kaldığın yerden devam edebilir veya temiz başlayabilirsin.",
+                                            fontFamily = InterFontFamily,
+                                            color = Color(0xFFCBBCEE),
+                                            fontSize = 11.sp
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        WizardMorCamPillChip(
+                                            label = "Devam Et",
+                                            selected = true,
+                                            onClick = { showRestoredDraftBanner = false },
+                                            modifier = Modifier.testTag("wizard_draft_continue_btn")
+                                        )
+                                        WizardMorCamPillChip(
+                                            label = "Sıfırla",
+                                            selected = false,
+                                            onClick = {
+                                                resetAllWizardFields()
+                                                Toast.makeText(context, "Taslak temizlendi.", Toast.LENGTH_SHORT).show()
+                                            },
+                                            modifier = Modifier.testTag("wizard_draft_reset_btn")
+                                        )
+                                    }
+                                }
+                            }
+                            Spacer(modifier = Modifier.height(12.dp))
+                        }
+
                     when (currentStep) {
                         // ── STEP 1 / 6: INTERACTION MODE ─────────────────────
                         0 -> {
@@ -948,6 +1039,47 @@ fun CreateBotWizardScreen(
                                         color = Color(0xFFD8C9F5),
                                         fontSize = 12.5.sp,
                                         lineHeight = 18.sp
+                                    )
+                                }
+                            }
+
+                            Spacer(modifier = Modifier.height(14.dp))
+
+                            WizardMorCamSectionCard(
+                                frostedBackdrop = frostedBackdrop,
+                                scrollSync = 0
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable { showLinkImportDialog = true }
+                                        .testTag("wizard_link_import_button"),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = "🔗 Linkten Karakter İçe Aktar",
+                                            fontFamily = DisplaySerifFontFamily,
+                                            color = Color(0xFFFAF6FF),
+                                            fontSize = 15.sp,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                        Spacer(modifier = Modifier.height(3.dp))
+                                        Text(
+                                            text = "HTTPS karakter sayfasından ad, kişilik, senaryo ve avatarı otomatik çek.",
+                                            fontFamily = InterFontFamily,
+                                            color = Color(0xFFCBBCEE),
+                                            fontSize = 11.5.sp,
+                                            lineHeight = 16.sp
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Icon(
+                                        imageVector = Icons.Default.ChevronRight,
+                                        contentDescription = "Linkten içe aktar",
+                                        tint = Color(0xFFD8B4FE),
+                                        modifier = Modifier.size(22.dp)
                                     )
                                 }
                             }
@@ -1262,7 +1394,57 @@ fun CreateBotWizardScreen(
 
                             Spacer(modifier = Modifier.height(18.dp))
 
-                            WizardFieldLabel(title = "Sizin Canlandırdığınız Karakterin Adı", required = true)
+                            var wizardPersonas by remember { mutableStateOf(com.example.util.UserPersonaStore.loadPersonas(context)) }
+                            var showWizardPersonaModal by remember { mutableStateOf(false) }
+                            LaunchedEffect(Unit) {
+                                if (userCharName.isBlank() && userCharDesc.isBlank()) {
+                                    com.example.util.UserPersonaStore.getDefaultPersona(context)?.let { def ->
+                                        userCharName = def.name
+                                        userCharDesc = com.example.util.UserPersonaStore.buildCombinedDescription(def)
+                                    }
+                                }
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                WizardFieldLabel(title = "Sizin Canlandırdığınız Karakterin Adı", required = true)
+                                Text(
+                                    text = "Personalar ›",
+                                    fontFamily = InterFontFamily,
+                                    color = Color(0xFFD8B4FE),
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(50))
+                                        .clickable { showWizardPersonaModal = true }
+                                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                                        .testTag("wizard_open_personas_btn")
+                                )
+                            }
+                            if (wizardPersonas.isNotEmpty()) {
+                                Spacer(modifier = Modifier.height(6.dp))
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    wizardPersonas.forEach { persona ->
+                                        val selected = userCharName.trim().equals(persona.name, ignoreCase = true)
+                                        com.example.ui.components.MorCamChipPill(
+                                            label = if (persona.isDefault) "★ ${persona.name}" else persona.name,
+                                            selected = selected,
+                                            onClick = {
+                                                userCharName = persona.name
+                                                userCharDesc = com.example.util.UserPersonaStore.buildCombinedDescription(persona)
+                                            }
+                                        )
+                                    }
+                                }
+                            }
                             Spacer(modifier = Modifier.height(8.dp))
                             WizardMorCamTextField(
                                 value = userCharName,
@@ -1290,6 +1472,36 @@ fun CreateBotWizardScreen(
                                 minHeight = 104.dp,
                                 modifier = Modifier.fillMaxWidth()
                             )
+
+                            if (userCharName.isNotBlank()) {
+                                Spacer(modifier = Modifier.height(10.dp))
+                                com.example.ui.components.MorCamChipPill(
+                                    label = "✦ Bu Kimliği Personalara Kaydet",
+                                    selected = false,
+                                    onClick = {
+                                        wizardPersonas = com.example.util.UserPersonaStore.savePersona(
+                                            context = context,
+                                            name = userCharName,
+                                            description = userCharDesc
+                                        )
+                                        android.widget.Toast.makeText(context, "Persona profiline kaydedildi ✨", android.widget.Toast.LENGTH_SHORT).show()
+                                    },
+                                    modifier = Modifier.testTag("wizard_save_to_personas_btn")
+                                )
+                            }
+
+                            if (showWizardPersonaModal) {
+                                com.example.ui.components.UserPersonaManagerModal(
+                                    onDismiss = {
+                                        wizardPersonas = com.example.util.UserPersonaStore.loadPersonas(context)
+                                        showWizardPersonaModal = false
+                                    },
+                                    onApplyPersona = { chosen ->
+                                        userCharName = chosen.name
+                                        userCharDesc = com.example.util.UserPersonaStore.buildCombinedDescription(chosen)
+                                    }
+                                )
+                            }
 
                             Spacer(modifier = Modifier.height(16.dp))
 
@@ -1810,6 +2022,35 @@ fun CreateBotWizardScreen(
             }
         }
 
+        if (showLinkImportDialog) {
+            ImportBotFromLinkDialog(
+                initialUrl = linkImportInputUrl,
+                onAiEnrich = onAiEnrichLinkImport,
+                onDismiss = { showLinkImportDialog = false },
+                onImported = { draft ->
+                    showLinkImportDialog = false
+                    showRestoredDraftBanner = false
+                    if (draft.name.isNotBlank()) {
+                        if (mode == "universe") universeName = draft.name else aiName = draft.name
+                    }
+                    if (draft.personality.isNotBlank()) aiPersonality = draft.personality
+                    if (draft.scenario.isNotBlank()) scenario = draft.scenario
+                    if (draft.openingMessage.isNotBlank()) openingMessage = draft.openingMessage
+                    if (draft.avatarUrl.isNotBlank()) avatarUrl = draft.avatarUrl
+                    saveWizardDraftToPrefs(flushSync = false)
+                    val notice = draft.infoMessage ?: if (draft.usedAiEnrichment) {
+                        "Karakter AI ile Türkçeleştirilerek aktarıldı ✨"
+                    } else {
+                        "Karakter bilgileri bağlantıdan aktarıldı ✨"
+                    }
+                    Toast.makeText(context, notice, Toast.LENGTH_LONG).show()
+                    if (draft.name.isNotBlank() && stepIdx == 0) {
+                        stepIdx = 1
+                    }
+                }
+            )
+        }
+
         // Sistem #3: 3-Option Draft Protection Dialog on Step 1 BackHandler
         if (showExitConfirmDialog) {
             MorCamDialogShell(
@@ -2015,3 +2256,171 @@ private fun WizardAvatarPickerCard(
         }
     }
 }
+
+@Composable
+private fun ImportBotFromLinkDialog(
+    initialUrl: String,
+    onAiEnrich: (suspend (com.example.util.BotLinkImporter.ExtractedBotProfile) -> com.example.util.BotLinkImporter.ImportedBotDraft?)?,
+    onDismiss: () -> Unit,
+    onImported: (com.example.util.BotLinkImporter.ImportedBotDraft) -> Unit
+) {
+    val context = LocalContext.current
+    val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
+    val scope = rememberCoroutineScope()
+
+    var rawInput by remember(initialUrl) { mutableStateOf(initialUrl) }
+    var useAiEnrichment by remember { mutableStateOf(onAiEnrich != null) }
+    var isLoading by remember { mutableStateOf(false) }
+    var errorMessage by remember { mutableStateOf<String?>(null) }
+
+    MorCamDialogShell(
+        onDismissRequest = { if (!isLoading) onDismiss() },
+        title = "Linkten Karakter İçe Aktar",
+        subtitle = "Yalnızca güvenli HTTPS sayfaları desteklenir",
+        icon = Icons.Default.AutoAwesome
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            com.example.ui.components.MorCamGlassTextField(
+                value = rawInput,
+                onValueChange = {
+                    rawInput = it
+                    errorMessage = null
+                },
+                placeholder = "https://... karakter sayfası bağlantısı",
+                singleLine = false,
+                minHeight = 64.dp,
+                modifier = Modifier.testTag("link_import_url_input")
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                WizardMorCamPillChip(
+                    label = "Panodan Yapıştır",
+                    selected = false,
+                    onClick = {
+                        val pasted = clipboard.getText()?.text.orEmpty().trim()
+                        if (pasted.isNotBlank()) {
+                            rawInput = com.example.util.BotLinkImporter.extractFirstHttpsUrl(pasted) ?: pasted
+                            errorMessage = null
+                        } else {
+                            Toast.makeText(context, "Panoda metin bulunamadı.", Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                    modifier = Modifier.testTag("link_import_paste_btn")
+                )
+                if (rawInput.isNotBlank() && !isLoading) {
+                    WizardMorCamPillChip(
+                        label = "Temizle",
+                        selected = false,
+                        onClick = {
+                            rawInput = ""
+                            errorMessage = null
+                        }
+                    )
+                }
+            }
+
+            if (onAiEnrich != null) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(Color(0x45180A30))
+                        .border(0.8.dp, Color(0x55B794F4), RoundedCornerShape(14.dp))
+                        .clickable(enabled = !isLoading) { useAiEnrichment = !useAiEnrichment }
+                        .padding(horizontal = 12.dp, vertical = 9.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "AI ile Türkçeleştir & Zenginleştir",
+                            fontFamily = InterFontFamily,
+                            color = Color.White,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = "Yabancı karakter metnini doğal Türkçe RP kartına çevirir",
+                            fontFamily = InterFontFamily,
+                            color = Color(0xFFCBBCEE),
+                            fontSize = 10.5.sp
+                        )
+                    }
+                    androidx.compose.material3.Switch(
+                        checked = useAiEnrichment,
+                        onCheckedChange = { if (!isLoading) useAiEnrichment = it },
+                        colors = androidx.compose.material3.SwitchDefaults.colors(
+                            checkedThumbColor = Color.White,
+                            checkedTrackColor = Color(0xFF9333EA)
+                        )
+                    )
+                }
+            }
+
+            if (!errorMessage.isNullOrBlank()) {
+                Text(
+                    text = "⚠ $errorMessage",
+                    fontFamily = InterFontFamily,
+                    color = Color(0xFFFCA5A5),
+                    fontSize = 11.5.sp,
+                    lineHeight = 16.sp
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                com.example.ui.components.MorCamCapsuleButton(
+                    text = "Vazgeç",
+                    onClick = { if (!isLoading) onDismiss() },
+                    variant = com.example.ui.components.MorCamButtonVariant.Secondary,
+                    enabled = !isLoading,
+                    modifier = Modifier.weight(1f)
+                )
+                com.example.ui.components.MorCamCapsuleButton(
+                    text = if (isLoading) "Çekiliyor..." else "İçe Aktar",
+                    onClick = {
+                        if (isLoading) return@MorCamCapsuleButton
+                        if (rawInput.isBlank()) {
+                            errorMessage = "Lütfen bir HTTPS bağlantısı gir."
+                            return@MorCamCapsuleButton
+                        }
+                        scope.launch {
+                            isLoading = true
+                            errorMessage = null
+                            val res = com.example.util.BotLinkImporter.importFromLink(
+                                context = context,
+                                rawInput = rawInput,
+                                useAiEnrichment = useAiEnrichment,
+                                aiEnrich = onAiEnrich
+                            )
+                            isLoading = false
+                            res.onSuccess { draft ->
+                                if (draft.blockedOrProtected && draft.name.isBlank() && draft.personality.isBlank()) {
+                                    errorMessage = draft.infoMessage
+                                        ?: "Bu sayfa koruma altında. Bilgileri manuel girebilirsin."
+                                } else {
+                                    onImported(draft)
+                                }
+                            }.onFailure { err ->
+                                errorMessage = err.message ?: "Bağlantıdan bilgi alınamadı."
+                            }
+                        }
+                    },
+                    variant = com.example.ui.components.MorCamButtonVariant.Primary,
+                    enabled = !isLoading && rawInput.isNotBlank(),
+                    modifier = Modifier.weight(1.25f).testTag("link_import_submit_btn")
+                )
+            }
+        }
+    }
+}
+

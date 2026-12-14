@@ -147,9 +147,32 @@ internal fun computeLastAssistantReplyIndex(messages: List<MessageEntity>): Int 
 internal fun isMessageAutoCollapsible(isOldMessage: Boolean, cleanText: String): Boolean =
     isOldMessage && (cleanText.length > 180 || cleanText.count { it == '\n' } >= 4)
 
+private fun foldTurkishHighlightChar(ch: Char): Char = when (ch) {
+    'İ', 'I', 'ı', 'i' -> 'i'
+    'Ş', 'ş' -> 's'
+    'Ğ', 'ğ' -> 'g'
+    'Ü', 'ü' -> 'u'
+    'Ö', 'ö' -> 'o'
+    'Ç', 'ç' -> 'c'
+    'Â', 'â' -> 'a'
+    'Î', 'î' -> 'i'
+    'Û', 'û' -> 'u'
+    else -> ch.lowercaseChar()
+}
+
+private fun foldTurkish1To1(input: String): String {
+    if (input.isEmpty()) return input
+    val sb = StringBuilder(input.length)
+    for (ch in input) {
+        sb.append(foldTurkishHighlightChar(ch))
+    }
+    return sb.toString()
+}
+
 /**
  * Formats narrative text using [formatNarrativeText] and overlays Mor Cam translucent
- * lavender highlights on all case-insensitive occurrences of [highlightQuery].
+ * lavender highlights on all Turkish case- and diacritic-insensitive occurrences of [highlightQuery].
+ * Uses 1:1 character folding so indices align identically with [base.text].
  */
 fun formatNarrativeTextWithHighlight(
     text: String,
@@ -160,15 +183,15 @@ fun formatNarrativeTextWithHighlight(
     if (q.isEmpty()) return base
 
     val raw = base.text
-    val lowerRaw = raw.lowercase(java.util.Locale.forLanguageTag("tr-TR"))
-    val lowerQ = q.lowercase(java.util.Locale.forLanguageTag("tr-TR"))
-    if (!lowerRaw.contains(lowerQ)) return base
+    val foldedRaw = foldTurkish1To1(raw)
+    val foldedQ = foldTurkish1To1(q)
+    if (foldedQ.isEmpty() || !foldedRaw.contains(foldedQ)) return base
 
     return buildAnnotatedString {
         append(base)
         var startIdx = 0
-        while (startIdx < lowerRaw.length) {
-            val found = lowerRaw.indexOf(lowerQ, startIdx)
+        while (startIdx < foldedRaw.length) {
+            val found = foldedRaw.indexOf(foldedQ, startIdx)
             if (found < 0) break
             addStyle(
                 style = SpanStyle(
@@ -176,9 +199,9 @@ fun formatNarrativeTextWithHighlight(
                     color = Color.White
                 ),
                 start = found,
-                end = (found + lowerQ.length).coerceAtMost(raw.length)
+                end = (found + foldedQ.length).coerceAtMost(raw.length)
             )
-            startIdx = found + lowerQ.length
+            startIdx = found + foldedQ.length
         }
     }
 }
@@ -311,14 +334,16 @@ internal fun IsolatedMessageTtsFooter(
             .testTag("message_tts_toggle_$messageId"),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Text(
-            text = timeFormatted.ifBlank { "22:50" },
-            color = Color(0xEBF8F5FF),
-            fontSize = 11.5.sp,
-            fontWeight = FontWeight.Normal,
-            fontFamily = InterFontFamily
-        )
-        Spacer(modifier = Modifier.width(5.dp))
+        if (timeFormatted.isNotBlank()) {
+            Text(
+                text = timeFormatted,
+                color = Color(0xEBF8F5FF),
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.Normal,
+                fontFamily = InterFontFamily
+            )
+            Spacer(modifier = Modifier.width(5.dp))
+        }
         if (isThisMsgSpeaking) {
             CosmicVoiceEqualizer(
                 active = true,
@@ -733,6 +758,9 @@ internal fun ChatUserMessageItem(
     onEdit: () -> Unit,
     onRewind: () -> Unit,
     onBranchFromHere: (() -> Unit)? = null,
+    onRetryFailedMessage: (() -> Unit)? = null,
+    onPinMessageToVault: (() -> Unit)? = null,
+    onAddMessageToLorebook: (() -> Unit)? = null,
     onDelete: () -> Unit
 ) {
     val clipboardManager = LocalClipboardManager.current
@@ -956,6 +984,29 @@ internal fun ChatUserMessageItem(
         modifier = Modifier.fillMaxWidth(),
         horizontalAlignment = Alignment.End
     ) {
+        if (msg.status == "failed" && onRetryFailedMessage != null) {
+            Row(
+                modifier = Modifier
+                    .padding(end = 18.dp, top = 4.dp, bottom = 2.dp)
+                    .clip(RoundedCornerShape(50))
+                    .background(Color(0x993E0E1A))
+                    .border(0.95.dp, Color(0xCCF87171), RoundedCornerShape(50))
+                    .clickable(enabled = !isSending) { onRetryFailedMessage() }
+                    .padding(horizontal = 12.dp, vertical = 6.dp)
+                    .testTag("retry_failed_user_msg_${msg.id}"),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = "⚠ Gönderilemedi · Tekrar Gönder",
+                    color = Color(0xFFFECACA),
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    fontFamily = InterFontFamily,
+                    maxLines = 1
+                )
+            }
+        }
         AnimatedVisibility(
             visible = isMenuOpen && !anyReactionPickerOpen,
             enter = fadeIn(tween(180)) + expandVertically(tween(180)),
@@ -1101,6 +1152,24 @@ internal fun ChatUserMessageItem(
                             showSecondaryUserActions = false
                             onRewind()
                         }
+                        if (onPinMessageToVault != null) {
+                            UserGlassActionPill(
+                                label = "📌 Hafızaya Sabitle",
+                                pillModifier = Modifier.testTag("msg_menu_pin_vault_${msg.id}")
+                            ) {
+                                showSecondaryUserActions = false
+                                onPinMessageToVault()
+                            }
+                        }
+                        if (onAddMessageToLorebook != null) {
+                            UserGlassActionPill(
+                                label = "📖 Lorebook'a Ekle",
+                                pillModifier = Modifier.testTag("msg_menu_add_lore_${msg.id}")
+                            ) {
+                                showSecondaryUserActions = false
+                                onAddMessageToLorebook()
+                            }
+                        }
                         if (onBranchFromHere != null) {
                             UserGlassActionPill(
                                 label = "🌿 Buradan Dallan",
@@ -1187,7 +1256,11 @@ internal fun ChatBotMessageItem(
     onDismissOlderVersionPreview: (() -> Unit)? = null,
     onBranchFromHere: (() -> Unit)? = null,
     onGenerateSceneImage: (() -> Unit)? = null,
-    onInspectSceneImage: (() -> Unit)? = null
+    onInspectSceneImage: (() -> Unit)? = null,
+    isIncomplete: Boolean = false,
+    onCompleteTruncatedMessage: (() -> Unit)? = null,
+    onPinMessageToVault: (() -> Unit)? = null,
+    onAddMessageToLorebook: (() -> Unit)? = null
 ) {
     val clipboardManager = LocalClipboardManager.current
     val context = LocalContext.current
@@ -1625,6 +1698,43 @@ internal fun ChatBotMessageItem(
             }
         }
 
+        if (isIncomplete && !isActionLocked && onCompleteTruncatedMessage != null) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 52.dp, end = 24.dp, top = 5.dp, bottom = 2.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(50))
+                        .background(
+                            Brush.linearGradient(
+                                listOf(Color(0xB83B126E), Color(0xB81E0A3D))
+                            )
+                        )
+                        .border(1.dp, Color(0xCCF0ABFC), RoundedCornerShape(50))
+                        .clickable {
+                            haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.TextHandleMove)
+                            onCompleteTruncatedMessage()
+                        }
+                        .padding(horizontal = 13.dp, vertical = 7.dp)
+                        .testTag("complete_truncated_msg_${msg.id}"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = "✦ Yarım Kaldı · Devamını Tamamla",
+                        color = Color(0xFFFAF5FF),
+                        fontSize = 11.8.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        fontFamily = InterFontFamily,
+                        maxLines = 1
+                    )
+                }
+            }
+        }
+
         // Non-Swipe Response Version Bar ([ ‹ ] 1 / N [ › ]) — explicit buttons ONLY, zero swipe gesture!
         if (msg.versionCount > 1 && onSwitchVersion != null) {
             val shownIdx = (olderVersionPreview?.versionIndex ?: msg.activeVersionIndex)
@@ -1967,6 +2077,28 @@ internal fun ChatBotMessageItem(
                                 showSecondaryAiActions = false
                                 onRewind()
                             }
+                            if (onPinMessageToVault != null) {
+                                BotGlassActionPill(
+                                    label = "📌 Hafızaya Sabitle",
+                                    pillModifier = Modifier.testTag("msg_menu_pin_vault_${msg.id}")
+                                ) {
+                                    haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.TextHandleMove)
+                                    onCloseMenu()
+                                    showSecondaryAiActions = false
+                                    onPinMessageToVault()
+                                }
+                            }
+                            if (onAddMessageToLorebook != null) {
+                                BotGlassActionPill(
+                                    label = "📖 Lorebook'a Ekle",
+                                    pillModifier = Modifier.testTag("msg_menu_add_lore_${msg.id}")
+                                ) {
+                                    haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.TextHandleMove)
+                                    onCloseMenu()
+                                    showSecondaryAiActions = false
+                                    onAddMessageToLorebook()
+                                }
+                            }
                             if (onBranchFromHere != null) {
                                 BotGlassActionPill(
                                     label = "🌿 Buradan Dallan",
@@ -2086,9 +2218,15 @@ internal fun ChatMessageTimelineList(
     onSwitchMessageVersion: ((String, Int) -> Unit)? = null,
     onForkFromPreviewedVersion: ((String) -> Unit)? = null,
     onDismissOlderVersionPreview: ((String) -> Unit)? = null,
+    onBranchFromHere: ((String) -> Unit)? = null,
     onRequestBranchFromMessage: ((String) -> Unit)? = null,
     onGenerateSceneImage: ((String) -> Unit)? = null,
     onInspectSceneImage: ((MessageEntity) -> Unit)? = null,
+    incompleteMessageIds: Set<String> = emptySet(),
+    onCompleteTruncatedMessage: ((String) -> Unit)? = null,
+    onRetryFailedMessage: ((String) -> Unit)? = null,
+    onPinMessageToVault: ((MessageEntity) -> Unit)? = null,
+    onAddMessageToLorebook: ((MessageEntity) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     // Precompute once in O(N) outside LazyColumn so user bubbles check reply status in O(1) instead of O(N^2)
@@ -2190,7 +2328,10 @@ internal fun ChatMessageTimelineList(
                     onToggleStar = { onToggleStar(msg.id) },
                     onEdit = { onStartEdit(msg) },
                     onRewind = { onRequestRewind(msg.id) },
-                    onBranchFromHere = onRequestBranchFromMessage?.let { cb -> { cb(msg.id) } },
+                    onBranchFromHere = (onRequestBranchFromMessage ?: onBranchFromHere)?.let { cb -> { cb(msg.id) } },
+                    onRetryFailedMessage = onRetryFailedMessage?.let { cb -> { cb(msg.id) } },
+                    onPinMessageToVault = onPinMessageToVault?.let { cb -> { cb(msg) } },
+                    onAddMessageToLorebook = onAddMessageToLorebook?.let { cb -> { cb(msg) } },
                     onDelete = { onDeleteMessage(msg.id) }
                 )
             } else {
@@ -2242,9 +2383,13 @@ internal fun ChatMessageTimelineList(
                     onSwitchVersion = onSwitchMessageVersion?.let { cb -> { idx -> cb(msg.id, idx) } },
                     onForkFromPreviewedVersion = onForkFromPreviewedVersion?.let { cb -> { cb(msg.id) } },
                     onDismissOlderVersionPreview = onDismissOlderVersionPreview?.let { cb -> { cb(msg.id) } },
-                    onBranchFromHere = onRequestBranchFromMessage?.let { cb -> { cb(msg.id) } },
+                    onBranchFromHere = (onRequestBranchFromMessage ?: onBranchFromHere)?.let { cb -> { cb(msg.id) } },
                     onGenerateSceneImage = onGenerateSceneImage?.let { cb -> { cb(msg.id) } },
-                    onInspectSceneImage = onInspectSceneImage?.let { cb -> { cb(msg) } }
+                    onInspectSceneImage = onInspectSceneImage?.let { cb -> { cb(msg) } },
+                    isIncomplete = msg.id in incompleteMessageIds,
+                    onCompleteTruncatedMessage = onCompleteTruncatedMessage?.let { cb -> { cb(msg.id) } },
+                    onPinMessageToVault = onPinMessageToVault?.let { cb -> { cb(msg) } },
+                    onAddMessageToLorebook = onAddMessageToLorebook?.let { cb -> { cb(msg) } }
                 )
             }
         }

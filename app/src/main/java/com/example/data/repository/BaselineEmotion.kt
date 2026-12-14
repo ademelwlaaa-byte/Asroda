@@ -102,12 +102,12 @@ object BaselineEmotionEngine {
         "conflicted_romantic" -> RelationshipAxes(affectionScore = 72, respectScore = 52, comfortScore = 40, resentmentScore = 55)
         "rival"               -> RelationshipAxes(affectionScore = 18, respectScore = 26, comfortScore = 14, resentmentScore = 70)
         "enemy"               -> RelationshipAxes(affectionScore = 10, respectScore = 15, comfortScore = 8,  resentmentScore = 85)
-        "stranger"            -> RelationshipAxes(affectionScore = 30, respectScore = 45, comfortScore = 32, resentmentScore = 0)
-        "authority"           -> RelationshipAxes(affectionScore = 48, respectScore = 78, comfortScore = 45, resentmentScore = 5)
-        "mentor"              -> RelationshipAxes(affectionScore = 60, respectScore = 82, comfortScore = 62, resentmentScore = 0)
-        "subordinate"         -> RelationshipAxes(affectionScore = 58, respectScore = 70, comfortScore = 58, resentmentScore = 5)
-        "companion_creature"  -> RelationshipAxes(affectionScore = 78, respectScore = 68, comfortScore = 80, resentmentScore = 0)
-        else                  -> RelationshipAxes(affectionScore = 50, respectScore = 50, comfortScore = 50, resentmentScore = 0)
+        "stranger"            -> RelationshipAxes(affectionScore = 32, respectScore = 44, comfortScore = 34, resentmentScore = 0)
+        "authority"           -> RelationshipAxes(affectionScore = 42, respectScore = 76, comfortScore = 40, resentmentScore = 5)
+        "mentor"              -> RelationshipAxes(affectionScore = 58, respectScore = 82, comfortScore = 60, resentmentScore = 0)
+        "subordinate"         -> RelationshipAxes(affectionScore = 54, respectScore = 70, comfortScore = 54, resentmentScore = 5)
+        "companion_creature"  -> RelationshipAxes(affectionScore = 76, respectScore = 68, comfortScore = 78, resentmentScore = 0)
+        else                  -> RelationshipAxes(affectionScore = 42, respectScore = 46, comfortScore = 42, resentmentScore = 0)
     }
 
     private val CONFLICT_KEYWORDS = Regex("""(?<![\p{L}\p{N}])(kavga|küs|küstü|tartışma|soğukluk|çatışma|kırgın|öfkeli|gergin)(?![\p{L}\p{N}])""")

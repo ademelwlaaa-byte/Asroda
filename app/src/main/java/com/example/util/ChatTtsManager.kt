@@ -56,6 +56,33 @@ class ChatTtsManager(context: Context) {
         val qualityScore: Int
     )
 
+    data class TtsPlaybackState(
+        val isPlaying: Boolean = false,
+        val isPaused: Boolean = false,
+        val messageId: String? = null,
+        val currentSegmentIndex: Int = 0,
+        val totalSegments: Int = 0,
+        val speechRate: Float = 1.0f,
+        val engineLabel: String = ""
+    ) {
+        val isActive: Boolean get() = messageId != null && (isPlaying || isPaused)
+        val progressFraction: Float
+            get() = if (totalSegments <= 0) 0f
+            else ((currentSegmentIndex + 1).toFloat() / totalSegments.toFloat()).coerceIn(0f, 1f)
+    }
+
+    private data class ActiveDeviceResumeContext(
+        val messageId: String?,
+        val rawText: String,
+        val speed: Float,
+        val pitch: Float,
+        val voiceName: String,
+        val languageTag: String,
+        val readActions: Boolean,
+        val emotionState: EmotionState?,
+        val allSegments: List<EmotionalTtsProsodyEngine.ProsodySegment>
+    )
+
     private data class PendingSpeakRequest(
         val messageId: String?,
         val rawText: String,
@@ -69,6 +96,7 @@ class ChatTtsManager(context: Context) {
     )
 
     private val appContext: Context = context.applicationContext
+    private val quickPrefs = appContext.getSharedPreferences(QUICK_PREFS_NAME, Context.MODE_PRIVATE)
     private val audioManager: AudioManager? =
         appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
     private val ttsScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -89,6 +117,17 @@ class ChatTtsManager(context: Context) {
     private var pendingSpeakRequest: PendingSpeakRequest? = null
 
     @Volatile
+    private var isPausedFlag: Boolean = false
+    @Volatile
+    private var quickSpeechRate: Float = loadPersistedQuickRate()
+    @Volatile
+    private var activeDeviceResumeContext: ActiveDeviceResumeContext? = null
+    @Volatile
+    private var activeDeviceBaseOffset: Int = 0
+    @Volatile
+    private var activeDeviceCurrentIndex: Int = 0
+
+    @Volatile
     private var audioFocusRequest: AudioFocusRequest? = null
     private val audioFocusLock = Any()
 
@@ -97,6 +136,9 @@ class ChatTtsManager(context: Context) {
 
     private val _speakingMessageId = MutableStateFlow<String?>(null)
     val speakingMessageId: StateFlow<String?> = _speakingMessageId.asStateFlow()
+
+    private val _playbackState = MutableStateFlow(TtsPlaybackState(speechRate = quickSpeechRate))
+    val playbackState: StateFlow<TtsPlaybackState> = _playbackState.asStateFlow()
 
     private val _availableVoices = MutableStateFlow<List<TtsVoiceOption>>(emptyList())
     val availableVoices: StateFlow<List<TtsVoiceOption>> = _availableVoices.asStateFlow()
@@ -117,17 +159,26 @@ class ChatTtsManager(context: Context) {
     @Volatile
     internal var deviceSpeakOverride: ((List<EmotionalTtsProsodyEngine.ProsodySegment>, String) -> Boolean)? = null
 
+    private fun loadPersistedQuickRate(): Float {
+        return try {
+            val saved = quickPrefs.getFloat(KEY_QUICK_RATE, 1.0f)
+            if (saved in QUICK_RATE_STEPS) saved else 1.0f
+        } catch (_: Exception) {
+            1.0f
+        }
+    }
+
     private val focusChangeListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
         when (focusChange) {
-            AudioManager.AUDIOFOCUS_LOSS,
+            AudioManager.AUDIOFOCUS_LOSS -> stop()
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
-                stop()
+                if (_isSpeaking.value) pause()
             }
         }
     }
 
     private val bookPlaybackListener: () -> Unit = {
-        if (_isSpeaking.value) {
+        if (_isSpeaking.value || isPausedFlag) {
             stop()
         }
     }
@@ -173,6 +224,18 @@ class ChatTtsManager(context: Context) {
                     val session = activeSessionId
                     if (utteranceId != null && session != null && utteranceId.startsWith(session)) {
                         _isSpeaking.value = true
+                        val suffix = utteranceId.removePrefix("${session}_")
+                        val localIdx = suffix.toIntOrNull()
+                        if (localIdx != null) {
+                            val globalIdx = activeDeviceBaseOffset + localIdx
+                            activeDeviceCurrentIndex = globalIdx
+                            val current = _playbackState.value
+                            _playbackState.value = current.copy(
+                                isPlaying = true,
+                                isPaused = false,
+                                currentSegmentIndex = globalIdx.coerceAtLeast(0)
+                            )
+                        }
                     }
                 }
 
@@ -370,6 +433,8 @@ class ChatTtsManager(context: Context) {
         activeSessionId = sessionId
         activeFinalUtteranceId = null
         pendingSpeakRequest = null
+        isPausedFlag = false
+        activeDeviceResumeContext = null
         _speakingMessageId.value = messageId
         _isSpeaking.value = true
         requestAudioFocus()
@@ -378,6 +443,15 @@ class ChatTtsManager(context: Context) {
             ?: resolveNeuralVoiceId(languageTag)
         val xmlLang = if (preferredNeuralVoice.startsWith("en-", ignoreCase = true)) "en-US" else "tr-TR"
         val batches = EmotionalTtsProsodyEngine.batchSegmentsForNeural(segments)
+        _playbackState.value = TtsPlaybackState(
+            isPlaying = true,
+            isPaused = false,
+            messageId = messageId,
+            currentSegmentIndex = 0,
+            totalSegments = batches.size.coerceAtLeast(1),
+            speechRate = quickSpeechRate,
+            engineLabel = "Nöral Ses"
+        )
 
         activeNeuralJob = ttsScope.launch {
             var currentBatchIdx = 0
@@ -462,6 +536,14 @@ class ChatTtsManager(context: Context) {
                     }
 
                     lastActiveTier = "neural"
+                    _playbackState.value = _playbackState.value.copy(
+                        isPlaying = !isPausedFlag,
+                        isPaused = isPausedFlag,
+                        currentSegmentIndex = idx,
+                        totalSegments = batches.size.coerceAtLeast(1),
+                        speechRate = quickSpeechRate,
+                        engineLabel = "Nöral Ses"
+                    )
                     val playedOk = playMp3FileBlocking(mp3File, sessionId)
                     if (!playedOk) {
                         if (activeSessionId == sessionId) {
@@ -539,7 +621,10 @@ class ChatTtsManager(context: Context) {
                         }
                         if (stillActive) {
                             try {
-                                mp.start()
+                                applyMediaPlayerSpeed(mp, quickSpeechRate)
+                                if (!isPausedFlag) {
+                                    mp.start()
+                                }
                             } catch (_: Exception) {
                                 releaseMediaPlayer(expected = player)
                                 if (cont.isActive) cont.resume(false)
@@ -570,9 +655,10 @@ class ChatTtsManager(context: Context) {
         languageTag: String,
         readActions: Boolean,
         emotionState: EmotionState?,
-        precomputedSegments: List<EmotionalTtsProsodyEngine.ProsodySegment>? = null
+        precomputedSegments: List<EmotionalTtsProsodyEngine.ProsodySegment>? = null,
+        startSegmentOffset: Int = 0
     ): Boolean {
-        val segments = precomputedSegments ?: EmotionalTtsProsodyEngine.buildProsodySegments(
+        val allSegments = precomputedSegments ?: EmotionalTtsProsodyEngine.buildProsodySegments(
             rawText = rawText,
             emotionState = emotionState,
             baseSpeed = speed,
@@ -581,10 +667,27 @@ class ChatTtsManager(context: Context) {
             emotionalProsodyEnabled = AppFeatureFlags.isTtsEmotionalProsodyEnabled,
             maxChunkChars = DEFAULT_MAX_CHUNK_CHARS
         )
-        if (segments.isEmpty()) {
+        if (allSegments.isEmpty()) {
             clearSpeakingState()
             return false
         }
+        val safeOffset = startSegmentOffset.coerceIn(0, allSegments.lastIndex)
+        val segments = if (safeOffset == 0) allSegments else allSegments.subList(safeOffset, allSegments.size)
+
+        activeDeviceResumeContext = ActiveDeviceResumeContext(
+            messageId = messageId,
+            rawText = rawText,
+            speed = speed,
+            pitch = pitch,
+            voiceName = voiceName,
+            languageTag = languageTag,
+            readActions = readActions,
+            emotionState = emotionState,
+            allSegments = allSegments
+        )
+        activeDeviceBaseOffset = safeOffset
+        activeDeviceCurrentIndex = safeOffset
+        isPausedFlag = false
 
         // Cold-start race protection: queue until onInit(SUCCESS) completes
         if (!isInitialized) {
@@ -601,6 +704,15 @@ class ChatTtsManager(context: Context) {
             )
             _speakingMessageId.value = messageId
             _isSpeaking.value = true
+            _playbackState.value = TtsPlaybackState(
+                isPlaying = true,
+                isPaused = false,
+                messageId = messageId,
+                currentSegmentIndex = safeOffset,
+                totalSegments = allSegments.size,
+                speechRate = quickSpeechRate,
+                engineLabel = "Cihaz Sesi"
+            )
             return true
         }
 
@@ -610,6 +722,15 @@ class ChatTtsManager(context: Context) {
         _speakingMessageId.value = messageId
         _isSpeaking.value = true
         lastActiveTier = "device"
+        _playbackState.value = TtsPlaybackState(
+            isPlaying = true,
+            isPaused = false,
+            messageId = messageId,
+            currentSegmentIndex = safeOffset,
+            totalSegments = allSegments.size,
+            speechRate = quickSpeechRate,
+            engineLabel = "Cihaz Sesi"
+        )
         requestAudioFocus()
 
         val testOverride = deviceSpeakOverride
@@ -626,12 +747,13 @@ class ChatTtsManager(context: Context) {
         }
 
         applyBaseVoiceSelection(engine, voiceName, languageTag)
+        val rateMult = quickSpeechRate.coerceIn(0.6f, 1.8f)
 
         segments.forEachIndexed { idx, seg ->
             val queueMode = if (idx == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
             val utteranceId = "${sessionId}_$idx"
             try {
-                engine.setSpeechRate(seg.effectiveAndroidRate)
+                engine.setSpeechRate((seg.effectiveAndroidRate * rateMult).coerceIn(0.5f, 2.0f))
                 engine.setPitch(seg.effectiveAndroidPitch)
                 engine.speak(seg.text, queueMode, null, utteranceId)
                 if (idx < segments.lastIndex && seg.pauseAfterMs > 0L) {
@@ -678,6 +800,159 @@ class ChatTtsManager(context: Context) {
             ),
             overrideNeuralVoiceId = neuralVoiceId
         )
+    }
+
+    private fun applyMediaPlayerSpeed(mp: MediaPlayer, rate: Float) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            try {
+                val safeRate = rate.coerceIn(0.6f, 1.8f)
+                val params = mp.playbackParams
+                params.speed = safeRate
+                mp.playbackParams = params
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    fun getQuickSpeechRate(): Float = quickSpeechRate
+
+    fun setQuickSpeechRate(rate: Float) {
+        val snapped = QUICK_RATE_STEPS.minByOrNull { kotlin.math.abs(it - rate) } ?: 1.0f
+        quickSpeechRate = snapped
+        try {
+            quickPrefs.edit().putFloat(KEY_QUICK_RATE, snapped).apply()
+        } catch (_: Exception) {
+        }
+        val state = _playbackState.value
+        _playbackState.value = state.copy(speechRate = snapped)
+
+        // Live-apply on active Edge Neural MediaPlayer without interrupting playback
+        val neuralApplied = synchronized(mediaPlayerLock) {
+            val mp = mediaPlayer
+            if (mp != null) {
+                try {
+                    val wasPlaying = mp.isPlaying
+                    applyMediaPlayerSpeed(mp, snapped)
+                    if (!wasPlaying && isPausedFlag && mp.isPlaying) {
+                        mp.pause()
+                    }
+                    true
+                } catch (_: Exception) {
+                    false
+                }
+            } else {
+                false
+            }
+        }
+
+        // If actively speaking on Android Device TTS, seamlessly restart current segment at the new speed
+        if (!neuralApplied && _isSpeaking.value && !isPausedFlag) {
+            val ctx = activeDeviceResumeContext
+            if (ctx != null) {
+                activeSessionId = "emochi_tts_rate_switch_${UUID.randomUUID().toString().take(6)}"
+                try { tts?.stop() } catch (_: Exception) {}
+                speakWithDeviceEngine(
+                    messageId = ctx.messageId,
+                    rawText = ctx.rawText,
+                    speed = ctx.speed,
+                    pitch = ctx.pitch,
+                    voiceName = ctx.voiceName,
+                    languageTag = ctx.languageTag,
+                    readActions = ctx.readActions,
+                    emotionState = ctx.emotionState,
+                    precomputedSegments = ctx.allSegments,
+                    startSegmentOffset = activeDeviceCurrentIndex
+                )
+            }
+        }
+    }
+
+    fun cycleSpeechRate(): Float {
+        val idx = QUICK_RATE_STEPS.indexOfFirst { kotlin.math.abs(it - quickSpeechRate) < 0.02f }
+        val next = QUICK_RATE_STEPS[(idx + 1).mod(QUICK_RATE_STEPS.size)]
+        setQuickSpeechRate(next)
+        return next
+    }
+
+    fun pause() {
+        val current = _playbackState.value
+        if (!current.isActive || current.isPaused) return
+        isPausedFlag = true
+        val pausedNeural = synchronized(mediaPlayerLock) {
+            val mp = mediaPlayer
+            if (mp != null) {
+                try {
+                    if (mp.isPlaying) mp.pause()
+                    true
+                } catch (_: Exception) {
+                    false
+                }
+            } else {
+                false
+            }
+        }
+        if (!pausedNeural && activeDeviceResumeContext != null) {
+            // Rotate sessionId so stop() callback does not wipe paused state
+            activeSessionId = "emochi_tts_paused_${UUID.randomUUID().toString().take(6)}"
+            activeFinalUtteranceId = null
+            try {
+                tts?.stop()
+            } catch (_: Exception) {
+            }
+        }
+        _isSpeaking.value = false
+        _playbackState.value = current.copy(isPlaying = false, isPaused = true)
+    }
+
+    fun resume() {
+        val current = _playbackState.value
+        if (!current.isActive || !current.isPaused) return
+        isPausedFlag = false
+        requestAudioFocus()
+
+        val resumedNeural = synchronized(mediaPlayerLock) {
+            val mp = mediaPlayer
+            if (mp != null) {
+                try {
+                    applyMediaPlayerSpeed(mp, quickSpeechRate)
+                    mp.start()
+                    true
+                } catch (_: Exception) {
+                    false
+                }
+            } else {
+                false
+            }
+        }
+        if (resumedNeural) {
+            _isSpeaking.value = true
+            _playbackState.value = current.copy(isPlaying = true, isPaused = false, speechRate = quickSpeechRate)
+            return
+        }
+
+        val ctx = activeDeviceResumeContext
+        if (ctx != null) {
+            speakWithDeviceEngine(
+                messageId = ctx.messageId,
+                rawText = ctx.rawText,
+                speed = ctx.speed,
+                pitch = ctx.pitch,
+                voiceName = ctx.voiceName,
+                languageTag = ctx.languageTag,
+                readActions = ctx.readActions,
+                emotionState = ctx.emotionState,
+                precomputedSegments = ctx.allSegments,
+                startSegmentOffset = activeDeviceCurrentIndex
+            )
+        } else {
+            clearSpeakingState()
+        }
+    }
+
+    fun togglePauseResume() {
+        val state = _playbackState.value
+        if (!state.isActive) return
+        if (state.isPaused) resume() else pause()
     }
 
     fun stop() {
@@ -838,12 +1113,21 @@ class ChatTtsManager(context: Context) {
         activeSessionId = null
         activeFinalUtteranceId = null
         pendingSpeakRequest = null
+        isPausedFlag = false
+        activeDeviceResumeContext = null
+        activeDeviceBaseOffset = 0
+        activeDeviceCurrentIndex = 0
         _isSpeaking.value = false
         _speakingMessageId.value = null
+        _playbackState.value = TtsPlaybackState(speechRate = quickSpeechRate)
         abandonAudioFocus()
     }
 
     companion object {
+        private const val QUICK_PREFS_NAME = "asroda_tts_quick_prefs"
+        private const val KEY_QUICK_RATE = "quick_rate"
+        val QUICK_RATE_STEPS = listOf(0.85f, 1.0f, 1.15f, 1.3f)
+
         const val DEFAULT_MAX_CHUNK_CHARS = 350
         const val PREVIEW_MESSAGE_ID = "__tts_voice_preview__"
         const val DEFAULT_PREVIEW_SAMPLE_TR =

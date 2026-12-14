@@ -95,4 +95,7 @@ interface MemoryCheckpointDao {
 
     @Query("DELETE FROM archived_memories WHERE id = :id")
     suspend fun deleteArchivedMemoryById(id: Long)
+
+    @Query("UPDATE memory_facts SET subject = :newSubject WHERE botId = :botId AND LOWER(TRIM(subject)) = LOWER(TRIM(:oldSubject)) AND (supersededBy IS NULL OR supersededBy = -1)")
+    suspend fun renameSubjectForBot(botId: String, oldSubject: String, newSubject: String)
 }

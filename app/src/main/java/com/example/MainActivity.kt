@@ -123,6 +123,11 @@ class MainActivity : ComponentActivity() {
         val botId = extractOpenChatBotId(intent)
         if (botId != null) {
             viewModel.openBot(botId)
+            return
+        }
+        val sharedUrl = extractSharedHttpsUrl(intent)
+        if (sharedUrl != null) {
+            viewModel.openWizardWithImportUrl(sharedUrl)
         }
     }
 
@@ -141,6 +146,13 @@ class MainActivity : ComponentActivity() {
         internal fun extractOpenChatBotId(intent: Intent?): String? {
             if (intent?.action != ACTION_OPEN_CHAT) return null
             return intent.getStringExtra(EXTRA_BOT_ID)?.trim()?.takeIf { it.isNotBlank() }
+        }
+
+        internal fun extractSharedHttpsUrl(intent: Intent?): String? {
+            if (intent?.action != Intent.ACTION_SEND) return null
+            if (intent.type?.startsWith("text/") != true) return null
+            val rawText = intent.getStringExtra(Intent.EXTRA_TEXT) ?: return null
+            return com.example.util.BotLinkImporter.extractFirstHttpsUrl(rawText)
         }
     }
 }
@@ -199,10 +211,14 @@ fun EmochiAppMain(viewModel: EmochiViewModel) {
                 val baselineAnalysisState by viewModel.baselineAnalysisState.collectAsStateWithLifecycle()
                 val isCreatingBot by viewModel.isCreatingBot.collectAsStateWithLifecycle()
                 val wizardSubmitError by viewModel.wizardSubmitError.collectAsStateWithLifecycle()
+                val pendingImportUrl by viewModel.pendingWizardImportUrl.collectAsStateWithLifecycle()
                 CreateBotWizardScreen(
                     baselineAnalysisState = baselineAnalysisState,
                     isSubmitting = isCreatingBot,
                     submitError = wizardSubmitError,
+                    initialImportUrl = pendingImportUrl,
+                    onConsumeInitialImportUrl = { viewModel.consumePendingWizardImportUrl() },
+                    onAiEnrichLinkImport = { extracted -> viewModel.enrichImportedBotDraftWithAi(extracted) },
                     onClearSubmitError = { viewModel.clearWizardSubmitError() },
                     onBack = {
                         viewModel.clearWizardSubmitError()

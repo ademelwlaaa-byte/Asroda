@@ -97,12 +97,12 @@ class BackupSnapshotManager(
         }
         val rawObj = try {
             JSONObject(jsonStr)
-        } catch (e: Exception) {
-            return BackupValidationResult(false, "Geçersiz yedek JSON formatı: ${e.message}")
+        } catch (_: Exception) {
+            return BackupValidationResult(false, "Yedek dosyası bozuk veya geçerli bir JSON belgesi değil.")
         }
 
         if (!rawObj.has("bots") && !rawObj.has("settings") && !rawObj.has("messages")) {
-            return BackupValidationResult(false, "Bu dosya geçerli bir Emochi yedeği değil (bot veya ayar verisi bulunamadı).")
+            return BackupValidationResult(false, "Bu dosya geçerli bir Asroda yedeği değil (bot veya ayar verisi bulunamadı).")
         }
 
         val declaredVersion = rawObj.optInt("version", 1)
@@ -115,8 +115,8 @@ class BackupSnapshotManager(
 
         val parsed = try {
             backupAdapter.fromJson(jsonStr)
-        } catch (e: Exception) {
-            return BackupValidationResult(false, "Yedek dosyası çözümlenemedi: ${e.message}")
+        } catch (_: Exception) {
+            return BackupValidationResult(false, "Yedek dosyası okunamadı; dosya eksik veya bozulmuş olabilir.")
         } ?: return BackupValidationResult(false, "Yedek dosyası çözümlenemedi.")
 
         return BackupValidationResult(isValid = true, snapshot = parsed)
@@ -242,7 +242,14 @@ class BackupSnapshotManager(
             affectionEvents = allAffectionEvents,
             memoryFragments = allMemoryFragments,
             sceneTemplates = allSceneTemplates,
-            messageVersions = allMessageVersions
+            messageVersions = allMessageVersions,
+            userPersonasJson = context?.let { ctx ->
+                try {
+                    com.example.util.UserPersonaStore.exportToJsonArray(ctx).toString()
+                } catch (_: Exception) {
+                    null
+                }
+            }
         )
     }
 
@@ -554,6 +561,20 @@ class BackupSnapshotManager(
             }
             if (snapshot.botLorebookLinks.isNotEmpty()) {
                 for (lnk in snapshot.botLorebookLinks) lorebookDao.linkBotToLorebook(lnk)
+            }
+        }
+
+        // Restore saved User Personas (SharedPreferences store)
+        val personasJsonStr = snapshot.userPersonasJson
+        if (context != null && !personasJsonStr.isNullOrBlank()) {
+            try {
+                val arr = org.json.JSONArray(personasJsonStr)
+                com.example.util.UserPersonaStore.importFromJsonArray(
+                    context = context,
+                    arr = arr,
+                    merge = !overwriteExisting
+                )
+            } catch (_: Exception) {
             }
         }
 

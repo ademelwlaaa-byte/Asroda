@@ -17,6 +17,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -71,7 +72,9 @@ class ProviderFallbackManager(
     data class StreamResult(
         val response: ModelResponseResult,
         val visibleText: String,
-        val usedStreaming: Boolean
+        val usedStreaming: Boolean,
+        val finishReason: String = "",
+        val isIncomplete: Boolean = false
     )
 
     data class AiUtilityModelSelectionResult(
@@ -87,6 +90,161 @@ class ProviderFallbackManager(
         const val STRICT_UTILITY_MAX_ATTEMPTS = 2
         const val STRICT_NARRATIVE_TIMEOUT_MS = 60_000L
         const val UNLIMITED_SAFETY_CALL_TIMEOUT_MS = 300_000L
+        const val STREAM_FIRST_TOKEN_STRICT_MS = 35_000L
+        const val STREAM_FIRST_TOKEN_RELAXED_MS = 120_000L
+        const val STREAM_INTER_CHUNK_STALL_MS = 28_000L
+        const val EARLY_CUT_MIN_CHARS = 120
+
+        private val INCOMPLETE_FINISH_REASONS = setOf(
+            "MAX_TOKENS", "LENGTH", "MAX_OUTPUT_TOKENS", "INCOMPLETE", "MODEL_LENGTH"
+        )
+        private val SENTENCE_TERMINATORS = setOf('.', '!', '?', '…', '"', '»', '”', '*', ')', '—', ':')
+
+        /**
+         * Resolves generous output token budget based on model family (thinking/reasoning vs standard)
+         * and bot's custom length preference so long literary replies + `[[STATE_JSON]]` never get cut off.
+         */
+        fun resolveNarrativeMaxOutputTokens(model: String, customLengthHint: String = ""): Int {
+            val lowerModel = model.trim().lowercase(Locale.ROOT)
+            val isThinkingOrReasoning = lowerModel.contains("r1") ||
+                lowerModel.contains("thinking") ||
+                lowerModel.contains("qwq") ||
+                lowerModel.contains("2.5-pro") ||
+                lowerModel.contains("2.5-flash") ||
+                lowerModel.contains("gemini-3") ||
+                lowerModel.contains("gemini-4") ||
+                lowerModel.contains("reasoner") ||
+                lowerModel.substringAfterLast('/').let { bare ->
+                    bare == "o1" || bare.startsWith("o1-") ||
+                        bare == "o3" || bare.startsWith("o3-") ||
+                        bare == "o4" || bare.startsWith("o4-") ||
+                        bare == "gpt-5" || bare.startsWith("gpt-5-")
+                }
+            if (isThinkingOrReasoning) return 8192
+
+            val lowerLen = customLengthHint.lowercase(Locale.forLanguageTag("tr-TR"))
+            val isLongMode = lowerLen.contains("uzun") ||
+                lowerLen.contains("long") ||
+                lowerLen.contains("roman") ||
+                lowerLen.contains("detay") ||
+                lowerLen.contains("geniş") ||
+                lowerLen.contains("genis")
+            return if (isLongMode) 6144 else 4096
+        }
+
+        /**
+         * Determines whether a cleaned narrative response was truncated mid-sentence or hit token/network limits.
+         */
+        fun isMessageIncomplete(
+            visibleText: String,
+            finishReason: String = "",
+            streamInterrupted: Boolean = false
+        ): Boolean {
+            if (streamInterrupted) return true
+            val normalizedReason = finishReason.trim().uppercase(Locale.ROOT)
+            if (normalizedReason in INCOMPLETE_FINISH_REASONS) return true
+
+            val trimmed = visibleText.trim()
+            if (trimmed.length < 80) return false
+            val lastChar = trimmed.last()
+            if (lastChar !in SENTENCE_TERMINATORS) {
+                return true
+            }
+            // Check unclosed double quotes (exclude escaped quotes)
+            val doubleQuoteCount = trimmed.count { it == '"' }
+            if (doubleQuoteCount % 2 != 0 && lastChar != '"') {
+                return true
+            }
+            // Check unclosed single-asterisk italics (ignoring bold `**`)
+            val singleAsteriskCount = trimmed.replace("**", "").count { it == '*' }
+            if (singleAsteriskCount % 2 != 0 && lastChar != '*') {
+                return true
+            }
+            return false
+        }
+
+        /**
+         * Seamlessly joins a truncated narrative [prefix] with a continuation [suffix]:
+         * - Removes accidental overlapping prefix/word repetition emitted by the model.
+         * - Prevents double spaces or glued words across the seam.
+         */
+        fun joinSeamlessContinuation(prefix: String, suffix: String): String {
+            val left = prefix.trimEnd()
+            var right = suffix.trimStart()
+            if (left.isEmpty()) return right
+            if (right.isEmpty()) return left
+
+            // Strip any accidental leading ellipsis or quotes echoed as continuation marker
+            if (right.startsWith("...") && !left.endsWith("...")) {
+                right = right.removePrefix("...").trimStart()
+            }
+            if (right.isEmpty()) return left
+
+            // 1. Exact character-level overlap check (up to 96 chars)
+            val maxOverlap = minOf(left.length, right.length, 96)
+            var overlapLen = 0
+            for (len in maxOverlap downTo 8) {
+                if (left.regionMatches(left.length - len, right, 0, len, ignoreCase = true)) {
+                    overlapLen = len
+                    break
+                }
+            }
+            if (overlapLen > 0) {
+                right = right.substring(overlapLen)
+            } else {
+                // 2. Word-level tail overlap check (last 2..6 words repeated at start of suffix)
+                val leftWords = left.split(Regex("""\s+""")).filter { it.isNotEmpty() }
+                val rightTokens = right.split(Regex("""\s+""")).filter { it.isNotEmpty() }
+                val maxW = minOf(6, leftWords.size, rightTokens.size)
+                var matchedWords = 0
+                for (w in maxW downTo 2) {
+                    val leftTail = leftWords.takeLast(w).joinToString(" ")
+                    val rightHead = rightTokens.take(w).joinToString(" ")
+                    if (leftTail.equals(rightHead, ignoreCase = true)) {
+                        matchedWords = w
+                        break
+                    }
+                }
+                if (matchedWords > 0) {
+                    var cutPos = 0
+                    var remaining = matchedWords
+                    val len = right.length
+                    while (cutPos < len && remaining > 0) {
+                        while (cutPos < len && right[cutPos].isWhitespace()) cutPos++
+                        while (cutPos < len && !right[cutPos].isWhitespace()) cutPos++
+                        remaining--
+                    }
+                    right = right.substring(cutPos).trimStart()
+                }
+            }
+
+            if (right.isEmpty()) return left
+
+            val leftLast = left.last()
+            val rightFirst = right.first()
+            val noSpaceBefore = rightFirst in setOf('.', ',', '!', '?', ';', ':', '…', ')', '»', '”', '\'')
+            val noSpaceAfter = leftLast in setOf('(', '«', '“', '\n', '-', '—')
+            val isMidWordContinuation = leftLast.isLetter() && rightFirst.isLetter() && rightFirst.isLowerCase() &&
+                !left.endsWith(" ") && left.substringAfterLast(' ').length <= 12 &&
+                right.substringBefore(' ').length <= 10 &&
+                !prefix.endsWith(" ")
+
+            val separator = when {
+                noSpaceBefore || noSpaceAfter -> ""
+                rightFirst == '\n' -> ""
+                isMidWordContinuation && !isStandaloneTurkishStartWord(right.substringBefore(' ')) -> ""
+                else -> " "
+            }
+            return left + separator + right
+        }
+
+        private fun isStandaloneTurkishStartWord(word: String): Boolean {
+            val w = word.lowercase(Locale.forLanguageTag("tr-TR")).trim('.', ',', '!', '?', '"', '*')
+            return w in setOf(
+                "ve", "ama", "fakat", "ancak", "lakin", "bir", "bu", "şu", "o", "ben", "sen", "biz", "siz",
+                "de", "da", "ki", "ile", "için", "gibi", "daha", "çok", "sonra", "önce", "hem", "ya", "veya"
+            )
+        }
 
         internal fun parseActiveChatModelsFromJson(rawBody: String): List<String> {
             val body = rawBody.trim()
@@ -631,6 +789,8 @@ class ProviderFallbackManager(
         messages: List<MessageEntity>,
         buildConfigGeminiKey: String,
         tools: List<MemoryToolDefinition> = emptyList(),
+        customLengthHint: String = "",
+        allowAutoContinuation: Boolean = true,
         onVisibleDelta: suspend (visibleSnapshot: String, isThinking: Boolean) -> Unit,
         onFirstToken: () -> Unit = {},
         onResetVisibleStream: suspend () -> Unit = {}
@@ -645,15 +805,18 @@ class ProviderFallbackManager(
                 tools = tools,
                 executionMode = ExecutionMode.NARRATIVE
             )
-            val clean = com.example.util.ResponseSanitizer.stripAllInternalProtocolBlocks(
+            val clean = com.example.util.ProtocolTagStripper.stripAllInternalProtocols(
                 EmochiRepository.cleanEmotionTags(nonStream.text)
             ).trim()
+            val incomplete = isMessageIncomplete(clean, nonStream.finishReason, streamInterrupted = false)
             onFirstToken()
             onVisibleDelta(clean, false)
             return StreamResult(
-                response = nonStream,
+                response = nonStream.copy(isIncomplete = incomplete),
                 visibleText = clean,
-                usedStreaming = false
+                usedStreaming = false,
+                finishReason = nonStream.finishReason,
+                isIncomplete = incomplete
             )
         }
 
@@ -689,18 +852,17 @@ class ProviderFallbackManager(
                 val latestUserText = messages.lastOrNull { it.role == "user" }?.text.orEmpty()
                 val isPureOocTurn = com.example.util.UserSentimentAnalyzer.isPureOocMessage(latestUserText)
 
-                // Shared connection pool streaming OkHttp client with per-chunk stall guard & bounded call deadline
+                // Smart timeout separation:
+                // - Never kill an actively streaming long narrative with a hard callTimeout (`0L`)!
+                // - Initial wait for first token: 35s (strict) / 120s (relaxed for reasoning models).
+                // - Inter-chunk stall read timeout: 28s once tokens are actively flowing.
+                val firstTokenTimeoutMs = if (timeoutCfg.strictEnabled) STREAM_FIRST_TOKEN_STRICT_MS else STREAM_FIRST_TOKEN_RELAXED_MS
+                val interChunkTimeoutMs = STREAM_INTER_CHUNK_STALL_MS
                 val streamClient = RetrofitClient.okHttpClient.newBuilder()
                     .connectTimeout(30_000L, java.util.concurrent.TimeUnit.MILLISECONDS)
                     .writeTimeout(30_000L, java.util.concurrent.TimeUnit.MILLISECONDS)
-                    .readTimeout(
-                        if (timeoutCfg.strictEnabled) timeoutCfg.readTimeoutMs else 180_000L,
-                        java.util.concurrent.TimeUnit.MILLISECONDS
-                    )
-                    .callTimeout(
-                        if (timeoutCfg.strictEnabled) 240_000L else 300_000L,
-                        java.util.concurrent.TimeUnit.MILLISECONDS
-                    )
+                    .readTimeout(maxOf(firstTokenTimeoutMs, interChunkTimeoutMs), java.util.concurrent.TimeUnit.MILLISECONDS)
+                    .callTimeout(0L, java.util.concurrent.TimeUnit.MILLISECONDS)
                     .build()
 
                 var lastError: Exception? = null
@@ -807,7 +969,8 @@ class ProviderFallbackManager(
                                 customEntity = customEntity,
                                 buildConfigGeminiKey = buildConfigGeminiKey,
                                 systemPrompt = activeSystemPrompt,
-                                messages = messages
+                                messages = messages,
+                                customLengthHint = customLengthHint
                             )
 
                             if (reqPair == null) {
@@ -826,7 +989,13 @@ class ProviderFallbackManager(
                                 single
                             } else {
                                 val (httpRequest, sseFormat) = reqPair
-                                SseStreamParser.stream(streamClient, httpRequest, sseFormat).collect { chunk ->
+                                collectSseWithSmartTimeouts(
+                                    streamClient = streamClient,
+                                    httpRequest = httpRequest,
+                                    sseFormat = sseFormat,
+                                    firstTokenTimeoutMs = firstTokenTimeoutMs,
+                                    interChunkTimeoutMs = interChunkTimeoutMs
+                                ) { chunk ->
                                     if (chunk.promptTokens > 0L) totalPromptTokens = chunk.promptTokens
                                     if (chunk.candidateTokens > 0L) totalCandidateTokens = chunk.candidateTokens
                                     if (chunk.finishReason.isNotEmpty()) lastFinishReason = chunk.finishReason
@@ -842,7 +1011,8 @@ class ProviderFallbackManager(
                                     toolCalls = emptyList(),
                                     promptTokens = totalPromptTokens,
                                     candidateTokens = totalCandidateTokens,
-                                    usedProvider = providerKey
+                                    usedProvider = providerKey,
+                                    finishReason = lastFinishReason
                                 )
                             }
                         }
@@ -944,6 +1114,49 @@ class ProviderFallbackManager(
                             }
                         }
 
+                        var finalVisibleClean = visibleClean
+                        var finalRawCombined = streamResponse.text
+                        var finalFinishReason = lastFinishReason.ifBlank { streamResponse.finishReason }
+                        var finalPromptTokens = totalPromptTokens.coerceAtLeast(streamResponse.promptTokens)
+                        var finalCandidateTokens = totalCandidateTokens.coerceAtLeast(streamResponse.candidateTokens)
+                        var finalIncomplete = isMessageIncomplete(
+                            visibleText = finalVisibleClean,
+                            finishReason = finalFinishReason,
+                            streamInterrupted = false
+                        )
+
+                        // Late-cut auto-continuation: if truncated after >= 120 chars, silently run 1 seamless continuation
+                        if (allowAutoContinuation && finalIncomplete && finalVisibleClean.length >= EARLY_CUT_MIN_CHARS) {
+                            val cont = tryExecuteSeamlessContinuation(
+                                streamClient = streamClient,
+                                providerKey = providerKey,
+                                resolvedModel = resolvedModel,
+                                settings = settings,
+                                customEntity = customEntity,
+                                buildConfigGeminiKey = buildConfigGeminiKey,
+                                systemPrompt = activeSystemPrompt,
+                                messages = messages,
+                                existingVisiblePrefix = finalVisibleClean,
+                                customLengthHint = customLengthHint,
+                                firstTokenTimeoutMs = firstTokenTimeoutMs,
+                                interChunkTimeoutMs = interChunkTimeoutMs,
+                                onVisibleJoined = { joined -> onVisibleDelta(joined, false) }
+                            )
+                            if (cont != null && cont.appendedVisible.isNotBlank()) {
+                                finalVisibleClean = cont.joinedVisible
+                                finalRawCombined = cont.combinedRaw
+                                finalFinishReason = cont.finishReason.ifBlank { finalFinishReason }
+                                finalPromptTokens += cont.promptTokens
+                                finalCandidateTokens += cont.candidateTokens
+                                finalIncomplete = isMessageIncomplete(
+                                    visibleText = finalVisibleClean,
+                                    finishReason = finalFinishReason,
+                                    streamInterrupted = false
+                                )
+                                onVisibleDelta(finalVisibleClean, false)
+                            }
+                        }
+
                         val latencyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
                         ProviderHealthTracker.recordSuccess(providerKey, latencyMs)
                         emitFallbackLog(
@@ -955,10 +1168,17 @@ class ProviderFallbackManager(
                         )
                         return@withContext StreamResult(
                             response = streamResponse.copy(
-                                usedProvider = streamResponse.usedProvider.ifBlank { providerKey }
+                                text = finalRawCombined,
+                                promptTokens = finalPromptTokens,
+                                candidateTokens = finalCandidateTokens,
+                                usedProvider = streamResponse.usedProvider.ifBlank { providerKey },
+                                finishReason = finalFinishReason,
+                                isIncomplete = finalIncomplete
                             ),
-                            visibleText = visibleClean,
-                            usedStreaming = true
+                            visibleText = finalVisibleClean,
+                            usedStreaming = true,
+                            finishReason = finalFinishReason,
+                            isIncomplete = finalIncomplete
                         )
                     } catch (tce: TimeoutCancellationException) {
                         val timeoutErr = SocketTimeoutException("SSE akışı zaman aşımına uğradı ($providerKey)")
@@ -966,19 +1186,45 @@ class ProviderFallbackManager(
                         if (firstTokenFired) {
                             sanitizer.finish()
                             val partialClean = EmochiRepository.cleanEmotionTags(sanitizer.visibleText).trim()
-                            if (partialClean.length >= 25) {
-                                onVisibleDelta(partialClean, false)
+                            if (partialClean.length >= EARLY_CUT_MIN_CHARS) {
+                                // Late timeout: try 1 seamless continuation before returning incomplete
+                                val cont = if (allowAutoContinuation) {
+                                    tryExecuteSeamlessContinuation(
+                                        streamClient = streamClient,
+                                        providerKey = providerKey,
+                                        resolvedModel = resolvedModel,
+                                        settings = settings,
+                                        customEntity = customEntity,
+                                        buildConfigGeminiKey = buildConfigGeminiKey,
+                                        systemPrompt = activeSystemPrompt,
+                                        messages = messages,
+                                        existingVisiblePrefix = partialClean,
+                                        customLengthHint = customLengthHint,
+                                        firstTokenTimeoutMs = firstTokenTimeoutMs,
+                                        interChunkTimeoutMs = interChunkTimeoutMs,
+                                        onVisibleJoined = { joined -> onVisibleDelta(joined, false) }
+                                    )
+                                } else null
+                                val finalVis = cont?.joinedVisible ?: partialClean
+                                val finalRaw = cont?.combinedRaw ?: sanitizer.rawFullText.ifBlank { partialClean }
+                                val stillIncomplete = cont == null || isMessageIncomplete(finalVis, cont.finishReason, false)
+                                onVisibleDelta(finalVis, false)
                                 return@withContext StreamResult(
                                     response = ModelResponseResult(
-                                        text = sanitizer.rawFullText.ifBlank { partialClean },
-                                        promptTokens = totalPromptTokens,
-                                        candidateTokens = totalCandidateTokens,
-                                        usedProvider = providerKey
+                                        text = finalRaw,
+                                        promptTokens = totalPromptTokens + (cont?.promptTokens ?: 0L),
+                                        candidateTokens = totalCandidateTokens + (cont?.candidateTokens ?: 0L),
+                                        usedProvider = providerKey,
+                                        finishReason = cont?.finishReason?.ifBlank { "INCOMPLETE" } ?: "INCOMPLETE",
+                                        isIncomplete = stillIncomplete
                                     ),
-                                    visibleText = partialClean,
-                                    usedStreaming = true
+                                    visibleText = finalVis,
+                                    usedStreaming = true,
+                                    finishReason = cont?.finishReason?.ifBlank { "INCOMPLETE" } ?: "INCOMPLETE",
+                                    isIncomplete = stillIncomplete
                                 )
                             } else {
+                                // Early cut (< 120 chars): NEVER treat as SUCCESS — reset & try next fallback provider!
                                 onResetVisibleStream()
                             }
                         }
@@ -1039,6 +1285,7 @@ class ProviderFallbackManager(
                             }.orEmpty()
                             if (nonStreamFallback != null && fallbackClean.isNotBlank()) {
                                 val latencyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+                                val fbIncomplete = isMessageIncomplete(fallbackClean, nonStreamFallback.finishReason, false)
                                 onFirstToken()
                                 onVisibleDelta(fallbackClean, false)
                                 ProviderHealthTracker.recordSuccess(providerKey, latencyMs)
@@ -1050,28 +1297,56 @@ class ProviderFallbackManager(
                                     )
                                 )
                                 return@withContext StreamResult(
-                                    response = nonStreamFallback,
+                                    response = nonStreamFallback.copy(isIncomplete = fbIncomplete),
                                     visibleText = fallbackClean,
-                                    usedStreaming = false
+                                    usedStreaming = false,
+                                    finishReason = nonStreamFallback.finishReason,
+                                    isIncomplete = fbIncomplete
                                 )
                             }
                         }
 
-                        // Post-first-token disconnect: preserve clean streamed text if substantial (>= 25 chars)
+                        // Post-first-token disconnect:
+                        // - Early cut (< 120 chars): NEVER return SUCCESS; reset & advance to next provider!
+                        // - Late cut (>= 120 chars): try 1 silent seamless continuation before preserving as incomplete.
                         if (firstTokenFired) {
                             sanitizer.finish()
                             val partialClean = EmochiRepository.cleanEmotionTags(sanitizer.visibleText).trim()
-                            if (partialClean.length >= 25) {
-                                onVisibleDelta(partialClean, false)
+                            if (partialClean.length >= EARLY_CUT_MIN_CHARS) {
+                                val cont = if (allowAutoContinuation) {
+                                    tryExecuteSeamlessContinuation(
+                                        streamClient = streamClient,
+                                        providerKey = providerKey,
+                                        resolvedModel = resolvedModel,
+                                        settings = settings,
+                                        customEntity = customEntity,
+                                        buildConfigGeminiKey = buildConfigGeminiKey,
+                                        systemPrompt = activeSystemPrompt,
+                                        messages = messages,
+                                        existingVisiblePrefix = partialClean,
+                                        customLengthHint = customLengthHint,
+                                        firstTokenTimeoutMs = firstTokenTimeoutMs,
+                                        interChunkTimeoutMs = interChunkTimeoutMs,
+                                        onVisibleJoined = { joined -> onVisibleDelta(joined, false) }
+                                    )
+                                } else null
+                                val finalVis = cont?.joinedVisible ?: partialClean
+                                val finalRaw = cont?.combinedRaw ?: sanitizer.rawFullText.ifBlank { partialClean }
+                                val stillIncomplete = cont == null || isMessageIncomplete(finalVis, cont.finishReason, false)
+                                onVisibleDelta(finalVis, false)
                                 return@withContext StreamResult(
                                     response = ModelResponseResult(
-                                        text = sanitizer.rawFullText.ifBlank { partialClean },
-                                        promptTokens = totalPromptTokens,
-                                        candidateTokens = totalCandidateTokens,
-                                        usedProvider = providerKey
+                                        text = finalRaw,
+                                        promptTokens = totalPromptTokens + (cont?.promptTokens ?: 0L),
+                                        candidateTokens = totalCandidateTokens + (cont?.candidateTokens ?: 0L),
+                                        usedProvider = providerKey,
+                                        finishReason = cont?.finishReason?.ifBlank { "INCOMPLETE" } ?: "INCOMPLETE",
+                                        isIncomplete = stillIncomplete
                                     ),
-                                    visibleText = partialClean,
-                                    usedStreaming = true
+                                    visibleText = finalVis,
+                                    usedStreaming = true,
+                                    finishReason = cont?.finishReason?.ifBlank { "INCOMPLETE" } ?: "INCOMPLETE",
+                                    isIncomplete = stillIncomplete
                                 )
                             } else {
                                 onResetVisibleStream()
@@ -1143,6 +1418,165 @@ class ProviderFallbackManager(
         )
     }
 
+    private data class SeamlessContinuationResult(
+        val joinedVisible: String,
+        val appendedVisible: String,
+        val combinedRaw: String,
+        val finishReason: String,
+        val promptTokens: Long,
+        val candidateTokens: Long
+    )
+
+    /**
+     * Collects an SSE flow using smart timeout separation:
+     * - Before first chunk (token/reasoning): allows [firstTokenTimeoutMs] (35s strict / 120s relaxed).
+     * - Between subsequent chunks: enforces [interChunkTimeoutMs] (28s stall guard) with NO total callTimeout cap.
+     */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private suspend fun collectSseWithSmartTimeouts(
+        streamClient: okhttp3.OkHttpClient,
+        httpRequest: Request,
+        sseFormat: SseStreamParser.SseFormat,
+        firstTokenTimeoutMs: Long,
+        interChunkTimeoutMs: Long,
+        onChunk: suspend (SseStreamParser.StreamChunk) -> Unit
+    ) {
+        kotlinx.coroutines.coroutineScope {
+            val channel = kotlinx.coroutines.channels.Channel<SseStreamParser.StreamChunk>(capacity = 32)
+            val producerJob = launch(Dispatchers.IO) {
+                try {
+                    SseStreamParser.stream(streamClient, httpRequest, sseFormat).collect { chunk ->
+                        channel.send(chunk)
+                    }
+                    channel.close()
+                } catch (t: Throwable) {
+                    channel.close(t)
+                }
+            }
+            try {
+                var receivedAny = false
+                while (true) {
+                    val waitMs = if (!receivedAny) firstTokenTimeoutMs else interChunkTimeoutMs
+                    val result = withTimeout(waitMs) { channel.receiveCatching() }
+                    if (result.isClosed) {
+                        result.exceptionOrNull()?.let { throw it }
+                        break
+                    }
+                    val chunk = result.getOrNull() ?: break
+                    receivedAny = true
+                    onChunk(chunk)
+                    if (chunk.isDone) break
+                }
+            } finally {
+                producerJob.cancel()
+                channel.close()
+            }
+        }
+    }
+
+    /**
+     * Runs a single silent seamless continuation pass feeding the tail (~700 chars) of [existingVisiblePrefix]
+     * so truncated narratives finish naturally in the exact same bubble without repeating earlier sentences.
+     */
+    private suspend fun tryExecuteSeamlessContinuation(
+        streamClient: okhttp3.OkHttpClient,
+        providerKey: String,
+        resolvedModel: String,
+        settings: UserSettingsEntity,
+        customEntity: CustomProviderEntity?,
+        buildConfigGeminiKey: String,
+        systemPrompt: String,
+        messages: List<MessageEntity>,
+        existingVisiblePrefix: String,
+        customLengthHint: String,
+        firstTokenTimeoutMs: Long,
+        interChunkTimeoutMs: Long,
+        onVisibleJoined: suspend (String) -> Unit
+    ): SeamlessContinuationResult? {
+        return try {
+            val tailSnippet = existingVisiblePrefix.takeLast(700)
+            val continuationInstruction = MessageEntity(
+                id = "seamless_continue_${System.currentTimeMillis()}",
+                botId = messages.firstOrNull()?.botId.orEmpty(),
+                role = "user",
+                text = "[KESİNTİSİZ DEVAM KOMUTU]: Önceki yanıtın tam şu noktada yarıda kesildi:\n\"\"\"$tailSnippet\"\"\"\n" +
+                    "Önceki cümleleri veya kelimeleri ASLA tekrar etme. Kaldığın kelimeden/noktadan itibaren aynı üslup ve ritimle dikişsiz devam ederek mevcut sahneyi doğal bir cümle sonuyla tamamla ve yalnızca en sona tek satır [[STATE_JSON {...}]] ekle.",
+                timestamp = System.currentTimeMillis()
+            )
+            val assistantSoFar = MessageEntity(
+                id = "seamless_partial_${System.currentTimeMillis()}",
+                botId = messages.firstOrNull()?.botId.orEmpty(),
+                role = "assistant",
+                text = existingVisiblePrefix,
+                timestamp = System.currentTimeMillis() - 1L
+            )
+            val contMessages = messages + assistantSoFar + continuationInstruction
+
+            val reqPair = buildNarrativeStreamHttpRequest(
+                providerKey = providerKey,
+                model = resolvedModel,
+                settings = settings,
+                customEntity = customEntity,
+                buildConfigGeminiKey = buildConfigGeminiKey,
+                systemPrompt = systemPrompt,
+                messages = contMessages,
+                customLengthHint = customLengthHint
+            ) ?: return null
+
+            val contSanitizer = StreamingTextSanitizer()
+            var contPromptTok = 0L
+            var contCandTok = 0L
+            var contFinishReason = ""
+
+            collectSseWithSmartTimeouts(
+                streamClient = streamClient,
+                httpRequest = reqPair.first,
+                sseFormat = reqPair.second,
+                firstTokenTimeoutMs = firstTokenTimeoutMs.coerceAtMost(35_000L),
+                interChunkTimeoutMs = interChunkTimeoutMs
+            ) { chunk ->
+                if (chunk.promptTokens > 0L) contPromptTok = chunk.promptTokens
+                if (chunk.candidateTokens > 0L) contCandTok = chunk.candidateTokens
+                if (chunk.finishReason.isNotEmpty()) contFinishReason = chunk.finishReason
+                if (chunk.token.isNotEmpty()) {
+                    val delta = contSanitizer.append(chunk.token)
+                    if (delta.visibleDelta.isNotEmpty()) {
+                        val liveJoined = joinSeamlessContinuation(existingVisiblePrefix, contSanitizer.visibleText)
+                        onVisibleJoined(liveJoined)
+                    }
+                }
+            }
+            contSanitizer.finish()
+            val appendedVisible = EmochiRepository.cleanEmotionTags(contSanitizer.visibleText).trim()
+            if (appendedVisible.isBlank()) return null
+
+            val joinedVisible = joinSeamlessContinuation(existingVisiblePrefix, appendedVisible)
+            val rawTailSuffix = contSanitizer.rawFullText.trim()
+            // Preserve any [[STATE_JSON]] emitted at the end of continuation so emotion/time parsing still receives it
+            val combinedRaw = if (rawTailSuffix.contains("STATE_JSON", ignoreCase = true) ||
+                com.example.util.ProtocolTagStripper.containsProtocolJsonSignature(rawTailSuffix)
+            ) {
+                val strippedTail = com.example.util.ProtocolTagStripper.stripAllInternalProtocols(rawTailSuffix)
+                val protocolTail = rawTailSuffix.removePrefix(strippedTail).trim()
+                if (protocolTail.isNotBlank()) "$joinedVisible\n$protocolTail" else joinedVisible
+            } else {
+                joinedVisible
+            }
+            SeamlessContinuationResult(
+                joinedVisible = joinedVisible,
+                appendedVisible = appendedVisible,
+                combinedRaw = combinedRaw,
+                finishReason = contFinishReason,
+                promptTokens = contPromptTok,
+                candidateTokens = contCandTok
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     internal fun buildNarrativeStreamHttpRequest(
         providerKey: String,
         model: String,
@@ -1150,9 +1584,11 @@ class ProviderFallbackManager(
         customEntity: CustomProviderEntity?,
         buildConfigGeminiKey: String,
         systemPrompt: String,
-        messages: List<MessageEntity>
+        messages: List<MessageEntity>,
+        customLengthHint: String = ""
     ): Pair<Request, SseStreamParser.SseFormat>? {
         val jsonMedia = "application/json; charset=utf-8".toMediaType()
+        val maxOutTokens = resolveNarrativeMaxOutputTokens(model, customLengthHint)
         val format: SseStreamParser.SseFormat
         val url: String
         val apiKey: String
@@ -1293,6 +1729,7 @@ class ProviderFallbackManager(
                         JSONObject()
                             .put("temperature", 0.90)
                             .put("topP", 0.95)
+                            .put("maxOutputTokens", maxOutTokens)
                     )
                     put(
                         "safetySettings",
@@ -1317,7 +1754,7 @@ class ProviderFallbackManager(
                 JSONObject().apply {
                     put("model", model)
                     if (systemPrompt.isNotBlank()) put("system", systemPrompt)
-                    put("max_tokens", 4096)
+                    put("max_tokens", maxOutTokens.coerceAtMost(8192))
                     put("temperature", 0.90)
                     put("stream", true)
                     put("messages", msgsArr)
@@ -1341,6 +1778,9 @@ class ProviderFallbackManager(
                     if (!isReasoning) {
                         put("temperature", 0.90)
                         put("top_p", 0.95)
+                        put("max_tokens", maxOutTokens)
+                    } else {
+                        put("max_completion_tokens", maxOutTokens)
                     }
                     put("stream", true)
                 }

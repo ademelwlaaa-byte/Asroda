@@ -14,23 +14,50 @@ object RepetitionDetector {
     private val nonWordRegex = Regex("[^\\p{L}\\p{Nd}\\s]+")
     private val spaceRegex = Regex("\\s+")
 
+    /** Common Turkish RP cliché gestures (canonical label -> stem/substring triggers). */
+    private val CLICHE_GESTURE_PATTERNS: List<Pair<String, Regex>> = listOf(
+        "derin bir nefes aldı" to Regex("""derin\s+bir\s+nefes\s+(?:al\p{L}*|ver\p{L}*)"""),
+        "gözlerini kıstı" to Regex("""gözlerin\p{L}*\s+kıs\p{L}*"""),
+        "çenesini sıktı" to Regex("""çenesin\p{L}*\s+sık\p{L}*"""),
+        "hafifçe gülümsedi" to Regex("""hafifçe\s+(?:gülüms\p{L}*|sırıt\p{L}*)"""),
+        "omuz silkti" to Regex("""omuz\s+silk\p{L}*"""),
+        "kaşlarını çattı" to Regex("""kaşların\p{L}*\s+çat\p{L}*"""),
+        "dudaklarını büktü" to Regex("""dudakların\p{L}*\s+(?:bük\p{L}*|ısır\p{L}*)"""),
+        "başını salladı" to Regex("""başın\p{L}*\s+(?:hafifçe\s+)?salla\p{L}*"""),
+        "iç çekti" to Regex("""(?:derin\s+)?iç\s+çek\p{L}*"""),
+        "bakışlarını kaçırdı" to Regex("""bakışların\p{L}*\s+kaçır\p{L}*"""),
+        "sessizce baktı" to Regex("""sessizce\s+(?:bak\p{L}*|süz\p{L}*)"""),
+        "alaycı bir gülümseme" to Regex("""alaycı\s+bir\s+(?:gülümse\p{L}*|sırıt\p{L}*)"""),
+        "yumruklarını sıktı" to Regex("""(?:ellerin\p{L}*|yumrukların\p{L}*)\s+sık\p{L}*""")
+    )
+
     fun detectLoopingPhrases(
         recentAssistantReplies: List<String>,
         ngramSize: Int = 4,
         minMessageOccurrences: Int = 2,
-        maxResults: Int = 5
+        maxResults: Int = 6
     ): List<String> {
         if (recentAssistantReplies.size < minMessageOccurrences || ngramSize < 2) return emptyList()
-        val window = recentAssistantReplies.takeLast(6)
+        val window = recentAssistantReplies.takeLast(5)
 
         // Track surface phrase keyed by Turkish-stemmed signature so "gözlerini kıstı" and "gözlerini kısarak" group together
         val stemSigFreq = LinkedHashMap<String, Int>()
         val stemSigSurface = LinkedHashMap<String, String>()
         val openingFreq = LinkedHashMap<String, Int>()
         val openingSurface = LinkedHashMap<String, String>()
+        val clichéGestureFreq = LinkedHashMap<String, Int>()
 
         for (reply in window) {
-            val words = nonWordRegex.replace(reply.lowercase(trLocale), " ")
+            val loweredReply = reply.lowercase(trLocale)
+
+            // 0. Detect repeated Turkish RP cliché gestures (even across inflected verb forms)
+            for ((label, regex) in CLICHE_GESTURE_PATTERNS) {
+                if (regex.containsMatchIn(loweredReply)) {
+                    clichéGestureFreq[label] = (clichéGestureFreq[label] ?: 0) + 1
+                }
+            }
+
+            val words = nonWordRegex.replace(loweredReply, " ")
                 .trim()
                 .split(spaceRegex)
                 .filter { it.length >= 2 }
@@ -73,6 +100,11 @@ object RepetitionDetector {
         }
 
         val combined = LinkedHashMap<String, Int>()
+        for ((label, count) in clichéGestureFreq) {
+            if (count >= minMessageOccurrences) {
+                combined[label] = maxOf(combined[label] ?: 0, count + 2)
+            }
+        }
         for ((sig, count) in openingFreq) {
             if (count >= minMessageOccurrences) {
                 val surface = openingSurface[sig] ?: continue

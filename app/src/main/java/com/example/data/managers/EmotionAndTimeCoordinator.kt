@@ -211,6 +211,20 @@ class EmotionAndTimeCoordinator(
             if (def.type in reached || milestoneDao.hasMilestoneKey(botId, def.type)) continue
             val value = if (def.field == "affection") affection else trust
             if (value >= def.threshold) {
+                if (suppressBaselineSpam) {
+                    val prevVal = if (def.field == "affection") {
+                        previousAffection ?: baselineEmo?.affection ?: 50
+                    } else {
+                        previousTrust ?: baselineEmo?.trust ?: 50
+                    }
+                    val baselineVal = if (def.field == "affection") (baselineEmo?.affection ?: 50) else (baselineEmo?.trust ?: 50)
+                    val crossedUpward = prevVal < def.threshold && baselineVal < def.threshold
+                    val enoughMessages = (messageCount ?: 0) >= 6
+                    if (baselineVal >= def.threshold || !crossedUpward || !enoughMessages) {
+                        // Never spam DB or toast with Day-1 thresholds already satisfied by baseline!
+                        continue
+                    }
+                }
                 val stampedTitle = MilestoneDefinitions.buildStampedTitle(
                     baseTitle = "${def.title} (${def.threshold})",
                     storyDayCounter = dayCounter,
@@ -228,22 +242,7 @@ class EmotionAndTimeCoordinator(
                 )
                 milestoneDao.insertMilestone(milestone)
                 reached.add(def.type)
-
-                if (suppressBaselineSpam) {
-                    val prevVal = if (def.field == "affection") {
-                        previousAffection ?: baselineEmo?.affection ?: 50
-                    } else {
-                        previousTrust ?: baselineEmo?.trust ?: 50
-                    }
-                    val baselineVal = if (def.field == "affection") (baselineEmo?.affection ?: 50) else (baselineEmo?.trust ?: 50)
-                    val crossedUpward = prevVal < def.threshold && baselineVal < def.threshold
-                    val enoughMessages = (messageCount ?: 0) >= 6
-                    if (crossedUpward && enoughMessages) {
-                        highestNewlyUnlocked = milestone
-                    }
-                } else {
-                    highestNewlyUnlocked = milestone
-                }
+                highestNewlyUnlocked = milestone
             }
         }
         return highestNewlyUnlocked
@@ -1042,6 +1041,11 @@ class EmotionAndTimeCoordinator(
         }
         layer1TimeUpdatedMap.remove(botId)
 
+        // Pure OOC isolation: meta-notes ((...)) / [OOC:...] MUST NEVER mutate emotion, trust, milestones, or story time.
+        if (resolvedUserMsgText.isNotBlank() && UserSentimentAnalyzer.isPureOocMessage(resolvedUserMsgText)) {
+            return EmochiRepository.cleanEmotionTags(rawResponse)
+        }
+
         val current = EmotionState.fromJson(bot.emotionState)
         val prevAffection = current.affection
         val prevPeak = maxOf(current.peakAffectionScore, prevAffection)
@@ -1598,12 +1602,15 @@ class EmotionAndTimeCoordinator(
                 )
             )
 
-            if (jsonObj != null) {
+            if (jsonObj != null || bot.mode == "universe") {
                 applySideCharacterJsonUpdates(
                     botId = botId,
                     bot = bot,
                     jsonObj = jsonObj,
                     rawResponse = rawResponse,
+                    resolvedUserMsgText = resolvedUserMsgText,
+                    fallbackDelta = parsedDelta,
+                    fallbackMood = finalUpdatedStateWithDecay.dominantEmotion,
                     totalMsgCount = totalMsgCount,
                     combinedContextMult = combinedContextMult,
                     regCount = regCount,
@@ -2028,21 +2035,6 @@ class EmotionAndTimeCoordinator(
                                 reappTrustDelta += 4
                                 reappAffectionDelta += 4
                                 pendingReappraisalDao.update(existing.copy(resolved = true, expired = false))
-                                val aiTitle = if (bot.mode == "universe") bot.universeName.ifBlank { bot.aiName } else bot.aiName.ifBlank { bot.universeName }
-                                memoryVaultCoordinator.commitLivingMemory(
-                                    botId = botId,
-                                    povCharacter = aiTitle.ifBlank { "Karakter" },
-                                    title = "Duygusal Olgunlaşma: ${existing.originalEventDescription.take(48)}",
-                                    emotionTag = "Huzur ve Kabulleniş",
-                                    salience = 7,
-                                    narrative = "İçimde taşıdığım \"${existing.originalEventDescription.take(120)}\" kırgınlığını bugün geride bırakıp olgunlukla kapattım.",
-                                    innerThought = "Bu yara eskisi kadar canımı yakmıyor; aramızdaki bağ yeniden nefes almaya başladı.",
-                                    rawChatTexts = listOf(rawResponse),
-                                    storyDayIndex = bot.storyDayCounter,
-                                    storyCalendarDateStr = bot.storyCalendarDate,
-                                    isBotSaved = true,
-                                    currentMessageCount = totalMsgCount
-                                )
                             }
                             "hardened" -> {
                                 reappAngerDelta += 6
@@ -2093,25 +2085,30 @@ class EmotionAndTimeCoordinator(
     private suspend fun applySideCharacterJsonUpdates(
         botId: String,
         bot: BotEntity,
-        jsonObj: JSONObject,
+        jsonObj: JSONObject?,
         rawResponse: String,
+        resolvedUserMsgText: String = "",
+        fallbackDelta: Int = 0,
+        fallbackMood: String = "nötr",
         totalMsgCount: Int,
         combinedContextMult: Double,
         regCount: Int,
         todayStr: String
     ) {
         val maxSideCharUpdates = 8
-        val sideArr = jsonObj.optJSONArray("cast_emo") ?: jsonObj.optJSONArray("side_character_updates")
+        val sideArr = jsonObj?.optJSONArray("cast_emo") ?: jsonObj?.optJSONArray("side_character_updates")
+        val seenNames = mutableSetOf<String>()
+        val confirmedCast = try {
+            castMemberDao.getCastMembersForBot(botId).filter { !it.pendingUserConfirmation && !it.isBlacklisted }
+        } catch (ce: CancellationException) { throw ce } catch (_: Exception) { emptyList() }
+        if (confirmedCast.isEmpty()) return
+
         if (sideArr != null) {
             try {
                 val recentText = try {
                     messageDao.getMessagesForBotList(botId).takeLast(4).joinToString(" ") { it.text }
                 } catch (ce: CancellationException) { throw ce } catch (_: Exception) { "" }
-                val confirmedCast = try {
-                    castMemberDao.getCastMembersForBot(botId).filter { !it.pendingUserConfirmation && !it.isBlacklisted }
-                } catch (ce: CancellationException) { throw ce } catch (_: Exception) { emptyList() }
 
-                val seenNames = mutableSetOf<String>()
                 val limit = minOf(sideArr.length(), maxSideCharUpdates)
                 for (i in 0 until limit) {
                     val entry = sideArr.optJSONObject(i) ?: continue
@@ -2238,6 +2235,64 @@ class EmotionAndTimeCoordinator(
                             obsessionScore = updatedCharState.obsessionScore,
                             dominantEmotion = moodStr,
                             fullVectorJson = updatedCharState.toJson()
+                        )
+                    )
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Exception) {}
+        }
+
+        // Universe-mode living character targeting: if model omitted cast_emo for an actively interacted
+        // confirmed character in this scene, gently update that character's own emotion state (zero duplicates).
+        if (bot.mode == "universe" && fallbackDelta != 0) {
+            try {
+                val sceneHaystack = "$resolvedUserMsgText\n$rawResponse".lowercase(trLocale)
+                val interactedCast = confirmedCast.filter { member ->
+                    val canonLower = member.name.trim().lowercase(trLocale)
+                    if (canonLower in seenNames) return@filter false
+                    val tokens = buildList {
+                        add(canonLower)
+                        member.name.trim().split(Regex("\\s+")).filter { it.length >= 3 }.forEach { add(it.lowercase(trLocale)) }
+                        CastDetectorEngine.extractStoredAliases(member.multiRoleJson)
+                            .map { it.trim().lowercase(trLocale) }
+                            .filter { it.length >= 3 }
+                            .forEach { add(it) }
+                    }
+                    tokens.any { tok -> sceneHaystack.contains(tok) }
+                }.take(2)
+
+                val gentleDelta = fallbackDelta.coerceIn(-4, 4)
+                val safeMood = EmotionEngine.normalizeTurkishEmotionLabel(fallbackMood, fallback = "nötr")
+                for (castMem in interactedCast) {
+                    val canonicalName = castMem.name.trim()
+                    if (!seenNames.add(canonicalName.lowercase(trLocale))) continue
+                    val existingCharEntity = emotionDao.getEmotionForCharacter(botId, canonicalName)
+                    val existingState = existingCharEntity
+                        ?.let { EmotionState.fromJson(it.emotionState) }
+                        ?: EmotionState.createDefault().let { base ->
+                            base.copy(
+                                dominantEmotion = safeMood,
+                                relationshipAxes = base.relationshipAxes.copy(
+                                    affectionScore = castMem.affectionScore.coerceIn(0, 100)
+                                )
+                            )
+                        }
+                    val newAff = (existingState.affection + gentleDelta).coerceIn(0, 100)
+                    val newTrust = (existingState.trust + (gentleDelta / 2)).coerceIn(0, 100)
+                    val updatedState = existingState.copy(
+                        dominantEmotion = safeMood,
+                        primaryEmotions = existingState.primaryEmotions.copy(trust = newTrust),
+                        relationshipAxes = existingState.relationshipAxes.copy(affectionScore = newAff)
+                    )
+                    val entityToSave = existingCharEntity
+                        ?.copy(characterName = canonicalName, emotionState = updatedState.toJson())
+                        ?: CharacterEmotionEntity(botId = botId, characterName = canonicalName, emotionState = updatedState.toJson())
+                    emotionDao.insertOrUpdate(entityToSave)
+                    castMemberDao.updateCastMember(
+                        castMem.copy(
+                            affectionScore = newAff,
+                            peakAffectionScore = maxOf(castMem.peakAffectionScore, newAff)
                         )
                     )
                 }

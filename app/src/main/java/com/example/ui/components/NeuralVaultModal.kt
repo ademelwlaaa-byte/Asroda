@@ -115,6 +115,7 @@ fun NeuralVaultModal(
 
     var editingFact by remember { mutableStateOf<com.example.data.local.MemoryFactEntity?>(null) }
     var editingEvent by remember { mutableStateOf<com.example.data.local.MemoryEventEntity?>(null) }
+    var editingPinnedEntry by remember { mutableStateOf<Triple<String, String, String>?>(null) }
 
     // Visible Neural Vault shows ONLY user-pinned entries + truly important CORE/ARC facts;
     // transient/ephemeral/summary notes stay cleanly separated inside Hidden Background RAG!
@@ -217,8 +218,11 @@ fun NeuralVaultModal(
                 MorCamChipPill(label = "$totalSaved Çekirdek", selected = true, onClick = {})
                 MorCamChipPill(
                     label = "Gizli RAG • $hiddenRagCount",
-                    selected = false,
-                    onClick = {},
+                    selected = categoryFilter == "Gizli RAG",
+                    onClick = {
+                        categoryFilter = "Gizli RAG"
+                        viewModel?.loadHiddenRagCount(bot.id)
+                    },
                     modifier = Modifier.testTag("hidden_rag_count_badge")
                 )
                 MorCamChipPill(
@@ -401,8 +405,8 @@ fun NeuralVaultModal(
                 )
             }
 
-            // Category Filter Chips (including İlişki Ağı & Arşiv tabs)
-            val presetCategories = listOf("Tümü", "İlişki Ağı", "Anılar", "Otomatik Bilgiler", "Arşiv", "Sabit", "İlişki", "Dünya/Mekan")
+            // Category Filter Chips (including İlişki Ağı, Gizli RAG & Arşiv tabs)
+            val presetCategories = listOf("Tümü", "İlişki Ağı", "Anılar", "Otomatik Bilgiler", "Gizli RAG", "Arşiv", "Sabit", "İlişki", "Dünya/Mekan")
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -411,6 +415,7 @@ fun NeuralVaultModal(
             ) {
                 presetCategories.forEach { cat ->
                     val chipLabel = when {
+                        cat == "Gizli RAG" && hiddenRagCount > 0 -> "Gizli RAG ($hiddenRagCount)"
                         cat == "Arşiv" && archivedMemories.isNotEmpty() -> "Arşiv (${archivedMemories.size})"
                         cat == "İlişki Ağı" && entityRelations.isNotEmpty() -> "İlişki Ağı (${entityRelations.size})"
                         else -> cat
@@ -420,15 +425,16 @@ fun NeuralVaultModal(
                         selected = categoryFilter == cat,
                         onClick = {
                             categoryFilter = cat
-                            if (cat == "Arşiv") {
-                                viewModel?.loadArchivedMemories(bot.id)
-                            } else if (cat == "İlişki Ağı") {
-                                viewModel?.loadEntityRelations(bot.id)
+                            when (cat) {
+                                "Arşiv" -> viewModel?.loadArchivedMemories(bot.id)
+                                "İlişki Ağı" -> viewModel?.loadEntityRelations(bot.id)
+                                "Gizli RAG" -> viewModel?.loadHiddenRagCount(bot.id)
                             }
                         },
                         modifier = when (cat) {
                             "Arşiv" -> Modifier.testTag("vault_tab_archive")
                             "İlişki Ağı" -> Modifier.testTag("vault_tab_knowledge_graph")
+                            "Gizli RAG" -> Modifier.testTag("vault_tab_hidden_rag")
                             else -> Modifier
                         }
                     )
@@ -442,6 +448,7 @@ fun NeuralVaultModal(
                 placeholder = when (categoryFilter) {
                     "Arşiv" -> "Arşivde ara..."
                     "İlişki Ağı" -> "İlişki ağında ara (ör. Aiden, kardeşi)..."
+                    "Gizli RAG" -> "Arka plan RAG kayıtlarında ara..."
                     else -> "Hafızada ara..."
                 },
                 leadingIcon = Icons.Default.Search,
@@ -457,12 +464,18 @@ fun NeuralVaultModal(
                 } else null
             )
 
-            // Saved Memory List Cards (or Arşiv / İlişki Ağı List)
+            // Saved Memory List Cards (or Gizli RAG / Arşiv / İlişki Ağı List)
             val isArchiveTab = categoryFilter == "Arşiv"
             val isGraphTab = categoryFilter == "İlişki Ağı"
+            val isHiddenRagTab = categoryFilter == "Gizli RAG"
+            val filteredHiddenRag = remember(hiddenRagFragments, searchQuery) {
+                if (searchQuery.isBlank()) hiddenRagFragments
+                else hiddenRagFragments.filter { it.content.contains(searchQuery, ignoreCase = true) }
+            }
             val totalItemsCount = when {
                 isArchiveTab -> filteredArchives.size
                 isGraphTab -> filteredRelations.size
+                isHiddenRagTab -> filteredHiddenRag.size
                 else -> filteredMemories.size + filteredFacts.size + filteredEvents.size + filteredRelations.size
             }
             if (totalItemsCount == 0) {
@@ -566,11 +579,13 @@ fun NeuralVaultModal(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = "#${archive.originalMemoryId} • $typeLabel",
+                                text = "$typeLabel · $reasonLabel",
                                 fontFamily = LiterarySerifFontFamily,
                                 color = MorCamTokens.SilverLavenderBright,
                                 fontSize = 12.5.sp,
                                 fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f)
                             )
                             Box(
@@ -585,7 +600,9 @@ fun NeuralVaultModal(
                                     fontFamily = InterFontFamily,
                                     color = MorCamTokens.LavenderLight,
                                     fontSize = 9.5.sp,
-                                    fontWeight = FontWeight.SemiBold
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    softWrap = false
                                 )
                             }
                         }
@@ -612,25 +629,74 @@ fun NeuralVaultModal(
                         }
                     }
                 }
+            } else if (isHiddenRagTab) {
+                filteredHiddenRag.forEachIndexed { idx, frag ->
+                    MorCamGlassCard(
+                        cornerRadius = 16.dp,
+                        modifier = Modifier.cosmicStaggeredEnter(index = idx, key = "rag_tab_${frag.id}")
+                    ) {
+                        Text(
+                            text = "Arka Plan RAG Kaydı",
+                            fontFamily = InterFontFamily,
+                            color = MorCamTokens.LavenderSoft,
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = frag.content,
+                            fontFamily = LiterarySerifFontFamily,
+                            color = MorCamTokens.SilverLavenderBright,
+                            fontSize = 12.2.sp,
+                            lineHeight = 17.sp
+                        )
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            MorCamCapsuleButton(
+                                text = "Vault'a Taşı",
+                                onClick = { viewModel?.promoteHiddenRagFragmentToVault(bot.id, frag) },
+                                variant = MorCamButtonVariant.Primary,
+                                icon = Icons.Default.Star,
+                                modifier = Modifier.testTag("rag_tab_promote_${frag.id}")
+                            )
+                            MorCamCircleIconButton(
+                                icon = Icons.Default.Delete,
+                                contentDescription = "Gizli Kaydı Sil",
+                                onClick = { viewModel?.deleteHiddenRagFragment(bot.id, frag.id) },
+                                size = 38.dp,
+                                isDestructive = true,
+                                modifier = Modifier.testTag("rag_tab_delete_${frag.id}")
+                            )
+                        }
+                    }
+                }
             } else {
-                // 1. Manual Injected Memories
-                filteredMemories.forEachIndexed { idx, (keyTag, catTag, bodyText) ->
+                // 1. Manual Injected Memories (stacked title above category pill, clean bullet formatting, edit + delete)
+                filteredMemories.forEachIndexed { idx, entry ->
+                    val (keyTag, catTag, bodyText) = entry
+                    val formattedBody = remember(bodyText) {
+                        bodyText.replace(":::", "\n• ").trim()
+                    }
                     MorCamGlassCard(
                         cornerRadius = 16.dp,
                         modifier = Modifier.cosmicStaggeredEnter(index = idx, key = "mem_${categoryFilter}_${keyTag}_$idx")
                     ) {
-                        Row(
+                        Column(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
+                            verticalArrangement = Arrangement.spacedBy(5.dp)
                         ) {
                             Text(
-                                text = keyTag,
+                                text = com.example.data.repository.MemoryEngine.humanizeTurkishTitle(keyTag),
                                 fontFamily = LiterarySerifFontFamily,
                                 color = MorCamTokens.SilverLavenderBright,
-                                fontSize = 13.sp,
+                                fontSize = 13.2.sp,
                                 fontWeight = FontWeight.SemiBold,
-                                modifier = Modifier.weight(1f)
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
                             )
                             Box(
                                 modifier = Modifier
@@ -640,17 +706,19 @@ fun NeuralVaultModal(
                                     .padding(horizontal = 8.dp, vertical = 2.dp)
                             ) {
                                 Text(
-                                    text = catTag,
+                                    text = com.example.data.repository.MemoryEngine.humanizeTurkishTitle(catTag),
                                     fontFamily = InterFontFamily,
                                     color = MorCamTokens.LavenderLight,
                                     fontSize = 9.5.sp,
-                                    fontWeight = FontWeight.SemiBold
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    softWrap = false
                                 )
                             }
                         }
                         Spacer(modifier = Modifier.height(6.dp))
                         Text(
-                            text = bodyText,
+                            text = formattedBody,
                             fontFamily = InterFontFamily,
                             color = MorCamTokens.LavenderLight,
                             fontSize = 12.sp,
@@ -659,27 +727,38 @@ fun NeuralVaultModal(
                         Spacer(modifier = Modifier.height(6.dp))
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.End
+                            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
+                            MorCamCircleIconButton(
+                                icon = Icons.Default.Edit,
+                                contentDescription = "Sabit Belleği Düzenle",
+                                onClick = { editingPinnedEntry = entry },
+                                size = 36.dp,
+                                modifier = Modifier.testTag("edit_pinned_memory_$idx")
+                            )
                             MorCamCircleIconButton(
                                 icon = Icons.Default.Delete,
                                 contentDescription = "Sil",
                                 onClick = {
                                     val lines = pinnedMemoryText.lines().toMutableList()
                                     val targetLine = "$keyTag ::: $catTag ::: $bodyText"
-                                    lines.remove(targetLine)
+                                    if (!lines.remove(targetLine)) {
+                                        lines.removeAll { it.trim() == bodyText.trim() || it.contains(bodyText.trim()) }
+                                    }
                                     val updated = lines.joinToString("\n")
                                     pinnedMemoryText = updated
                                     onSaveMemory(bot.copy(pinnedMemory = updated))
                                 },
                                 size = 36.dp,
-                                isDestructive = true
+                                isDestructive = true,
+                                modifier = Modifier.testTag("delete_pinned_memory_$idx")
                             )
                         }
                     }
                 }
 
-                // 2. Automatic Neural Vault Facts (with #ID, tier badge, and one-tap ★ permanent lock button)
+                // 2. Automatic Neural Vault Facts (zero #ID, humanized Turkish keys, clean lock pill)
                 filteredFacts.forEachIndexed { idx, fact ->
                     val lifecycle = remember(fact.id, fact.confidence) {
                         com.example.data.repository.MemoryLifecycleCodec.parse(fact.confidence)
@@ -688,6 +767,11 @@ fun NeuralVaultModal(
                         lifecycle,
                         bot.storyDayCounter
                     )
+                    val cleanTitle = remember(fact.subject, fact.key) {
+                        val subjectLabel = fact.subject.trim().ifBlank { "Genel" }
+                        val keyLabel = com.example.data.repository.MemoryEngine.humanizeTurkishTitle(fact.key)
+                        "$subjectLabel · $keyLabel"
+                    }
                     MorCamGlassCard(
                         cornerRadius = 16.dp,
                         modifier = Modifier.cosmicStaggeredEnter(index = idx + filteredMemories.size, key = "fact_${categoryFilter}_${fact.id}")
@@ -698,27 +782,34 @@ fun NeuralVaultModal(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = "#${fact.id} • ${fact.subject} • ${fact.key}",
+                                text = cleanTitle,
                                 fontFamily = LiterarySerifFontFamily,
                                 color = MorCamTokens.SilverLavenderBright,
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.SemiBold,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f)
                             )
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(50))
-                                    .background(if (fact.userCorrected) Color(0x55A855F7) else Color(0x557C3AED))
-                                    .border(0.7.dp, MorCamTokens.RimGradient, RoundedCornerShape(50))
-                                    .padding(horizontal = 8.dp, vertical = 2.dp)
-                            ) {
-                                Text(
-                                    text = if (fact.userCorrected) "★ KİLİTLİ" else "AI OTOMATİK",
-                                    fontFamily = InterFontFamily,
-                                    color = MorCamTokens.SilverLavenderBright,
-                                    fontSize = 9.5.sp,
-                                    fontWeight = FontWeight.SemiBold
-                                )
+                            if (fact.userCorrected) {
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(50))
+                                        .background(Color(0x55A855F7))
+                                        .border(0.7.dp, MorCamTokens.RimGradient, RoundedCornerShape(50))
+                                        .padding(horizontal = 8.dp, vertical = 2.dp)
+                                ) {
+                                    Text(
+                                        text = "★ Kilitli",
+                                        fontFamily = InterFontFamily,
+                                        color = MorCamTokens.SilverLavenderBright,
+                                        fontSize = 9.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
                             }
                         }
                         if (!fact.userCorrected && lifecycle.tier == com.example.data.repository.MemoryTier.EPHEMERAL) {
@@ -779,7 +870,7 @@ fun NeuralVaultModal(
                                 icon = if (fact.userCorrected) Icons.Default.Star else Icons.Outlined.StarBorder,
                                 contentDescription = if (fact.userCorrected) "Kilidi Kaldır" else "AI Düzenlemesine Karşı Kilitle",
                                 onClick = { viewModel?.toggleMemoryFactLock(fact) },
-                                size = 48.dp,
+                                size = 34.dp,
                                 isActive = fact.userCorrected,
                                 modifier = Modifier.testTag("lock_fact_${fact.id}")
                             )
@@ -787,14 +878,14 @@ fun NeuralVaultModal(
                                 icon = Icons.Default.Edit,
                                 contentDescription = "Düzenle",
                                 onClick = { editingFact = fact },
-                                size = 48.dp,
+                                size = 34.dp,
                                 modifier = Modifier.testTag("edit_fact_${fact.id}")
                             )
                             MorCamCircleIconButton(
                                 icon = Icons.Default.Delete,
                                 contentDescription = "Sil",
                                 onClick = { viewModel?.deleteMemoryFact(fact.id) },
-                                size = 48.dp,
+                                size = 34.dp,
                                 isDestructive = true,
                                 modifier = Modifier.testTag("delete_fact_${fact.id}")
                             )
@@ -802,7 +893,7 @@ fun NeuralVaultModal(
                     }
                 }
 
-                // 3. Multi-POV Living Memories ("Yaşanan Anılar")
+                // 3. Multi-POV Living Memories ("Yaşanan Anılar") with proper Turkish genitive harmony
                 filteredEvents.forEachIndexed { idx, event ->
                     val living = remember(event.id, event.description) {
                         com.example.data.repository.LivingMemoryCodec.parse(event.description, event.importanceScore)
@@ -817,13 +908,20 @@ fun NeuralVaultModal(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = if (living.isStructured) "✦ ${living.povCharacter}'ın Gözünden" else "Yaşanan Anı #${event.id}",
+                                text = if (living.isStructured) {
+                                    "✦ ${com.example.data.repository.MemoryEngine.formatTurkishGenitive(living.povCharacter)} Gözünden"
+                                } else {
+                                    "✦ Yaşanan Anı"
+                                },
                                 fontFamily = InterFontFamily,
                                 color = Color(0xFFD8B4FE),
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f)
                             )
+                            Spacer(modifier = Modifier.width(6.dp))
                             Box(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(50))
@@ -834,11 +932,13 @@ fun NeuralVaultModal(
                                 Text(
                                     text = if (living.isStructured) {
                                         "★ ${living.salience}/10" + if (living.emotionTag.isNotBlank()) " • ${living.emotionTag}" else ""
-                                    } else "ANI KAYDI",
+                                    } else "Anı Kaydı",
                                     fontFamily = InterFontFamily,
                                     color = MorCamTokens.SilverLavenderBright,
                                     fontSize = 9.5.sp,
-                                    fontWeight = FontWeight.SemiBold
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    softWrap = false
                                 )
                             }
                         }
@@ -890,13 +990,13 @@ fun NeuralVaultModal(
                                 icon = Icons.Default.Edit,
                                 contentDescription = "Düzenle",
                                 onClick = { editingEvent = event },
-                                size = 36.dp
+                                size = 34.dp
                             )
                             MorCamCircleIconButton(
                                 icon = Icons.Default.Delete,
                                 contentDescription = "Sil",
                                 onClick = { viewModel?.deleteMemoryEvent(event.id) },
-                                size = 36.dp,
+                                size = 34.dp,
                                 isDestructive = true
                             )
                         }
@@ -1253,6 +1353,76 @@ fun NeuralVaultModal(
                                 )
                             )
                             editingEvent = null
+                        },
+                        variant = MorCamButtonVariant.Primary,
+                        modifier = Modifier.weight(1.1f)
+                    )
+                }
+            }
+        }
+    }
+
+    if (editingPinnedEntry != null) {
+        val original = editingPinnedEntry!!
+        var editKey by remember(original) { mutableStateOf(original.first) }
+        var editCat by remember(original) { mutableStateOf(original.second) }
+        var editBody by remember(original) { mutableStateOf(original.third) }
+
+        MorCamDialogShell(
+            onDismissRequest = { editingPinnedEntry = null },
+            title = "Sabit Belleği Düzenle",
+            subtitle = "Kalıcı hafıza kaydının başlığını ve içeriğini güncelle",
+            icon = Icons.Default.Edit
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("Başlık / Anahtar", fontFamily = LiterarySerifFontFamily, color = MorCamTokens.LavenderSoft, fontSize = 12.sp)
+                MorCamGlassTextField(
+                    value = editKey,
+                    onValueChange = { editKey = it },
+                    placeholder = "Örn: Takma İsim"
+                )
+                Text("Kategori", fontFamily = LiterarySerifFontFamily, color = MorCamTokens.LavenderSoft, fontSize = 12.sp)
+                MorCamGlassTextField(
+                    value = editCat,
+                    onValueChange = { editCat = it },
+                    placeholder = "Örn: Bilgi (Core)"
+                )
+                Text("İçerik", fontFamily = LiterarySerifFontFamily, color = MorCamTokens.LavenderSoft, fontSize = 12.sp)
+                MorCamGlassTextField(
+                    value = editBody,
+                    onValueChange = { editBody = it },
+                    placeholder = "Hatırlanması gereken detay...",
+                    singleLine = false,
+                    minHeight = 82.dp
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    MorCamCapsuleButton(
+                        text = "İptal",
+                        onClick = { editingPinnedEntry = null },
+                        variant = MorCamButtonVariant.Secondary,
+                        modifier = Modifier.weight(1f)
+                    )
+                    MorCamCapsuleButton(
+                        text = "Kaydet",
+                        onClick = {
+                            if (editBody.isNotBlank()) {
+                                val oldLine = "${original.first} ::: ${original.second} ::: ${original.third}"
+                                val newLine = "${editKey.trim().ifBlank { "BELLEK" }} ::: ${editCat.trim().ifBlank { "BİLGİ (CORE)" }} ::: ${editBody.trim()}"
+                                val lines = pinnedMemoryText.lines().toMutableList()
+                                val idx = lines.indexOfFirst { it.trim() == oldLine.trim() || it.trim() == original.third.trim() }
+                                if (idx >= 0) {
+                                    lines[idx] = newLine
+                                } else {
+                                    lines.add(newLine)
+                                }
+                                val updated = lines.filter { it.isNotBlank() }.joinToString("\n")
+                                pinnedMemoryText = updated
+                                onSaveMemory(bot.copy(pinnedMemory = updated))
+                            }
+                            editingPinnedEntry = null
                         },
                         variant = MorCamButtonVariant.Primary,
                         modifier = Modifier.weight(1.1f)

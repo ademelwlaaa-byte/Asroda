@@ -170,8 +170,12 @@ fun ChatScreen(
     val branchFamily by viewModel.branchFamily.collectAsStateWithLifecycle()
     val branchMessageCounts by viewModel.branchMessageCounts.collectAsStateWithLifecycle()
     val generatingSceneImageIds by viewModel.generatingSceneImageIds.collectAsStateWithLifecycle()
+    val incompleteMessageIds by viewModel.incompleteMessageIds.collectAsStateWithLifecycle()
     val activeGuestBots by viewModel.activeGuestBots.collectAsStateWithLifecycle()
     val tokenContextMetrics by viewModel.tokenContextMetrics.collectAsStateWithLifecycle()
+    var showQuickApiSettings by remember(bot.id) { mutableStateOf(false) }
+    var pinningToVaultMessage by remember(bot.id) { mutableStateOf<MessageEntity?>(null) }
+    var addingToLorebookMessage by remember(bot.id) { mutableStateOf<MessageEntity?>(null) }
     val allUserBots by viewModel.botList.collectAsStateWithLifecycle()
     val isRecalibratingTimeline by viewModel.isRecalibratingTimeline.collectAsStateWithLifecycle()
     var timelineRecalibrationSummary by remember(bot.id) { mutableStateOf<String?>(null) }
@@ -267,6 +271,8 @@ fun ChatScreen(
         try {
             val clamped = anchorIdx.coerceIn(0, (listState.layoutInfo.totalItemsCount - 1).coerceAtLeast(0))
             listState.scrollToItem(clamped)
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
         } catch (_: Exception) {}
         pendingPrependAnchorIndex = null
     }
@@ -306,8 +312,16 @@ fun ChatScreen(
         if (idxInVisible >= 0) {
             androidx.compose.runtime.withFrameNanos { }
             val lazyIdx = idxInVisible + if (hasLoadOlderHeader) 1 else 0
-            try { listState.animateScrollToItem(lazyIdx) } catch (_: Exception) {
-                try { listState.scrollToItem(lazyIdx) } catch (_: Exception) {}
+            try {
+                listState.animateScrollToItem(lazyIdx)
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
+            } catch (_: Exception) {
+                try {
+                    listState.scrollToItem(lazyIdx)
+                } catch (ce2: kotlinx.coroutines.CancellationException) {
+                    throw ce2
+                } catch (_: Exception) {}
             }
             highlightedMessageId = targetId
             pendingJumpMessageId = null
@@ -835,6 +849,10 @@ fun ChatScreen(
                         },
                         onOpenStarredSheet = { showStarredSheet = true },
                         onStopSpeaking = onStopSpeaking,
+                        ttsPlaybackStateFlow = viewModel.ttsPlaybackState,
+                        onToggleTtsPauseResume = { viewModel.toggleTtsPauseResume() },
+                        onCycleTtsRate = { viewModel.cycleTtsSpeechRate() },
+                        onJumpToTtsMessage = { msgId -> jumpToMessageById(msgId) },
                         branchFamilyCount = branchFamily.size,
                         onOpenBranchTree = {
                             viewModel.loadBranchFamilyForBot(bot.id)
@@ -847,6 +865,9 @@ fun ChatScreen(
                     )
                 },
                 bottomBar = {
+                    val latestAssistantMsgText = remember(validMessages) {
+                        validMessages.lastOrNull { it.role == "assistant" }?.text.orEmpty()
+                    }
                     ChatBottomInputDock(
                         inputText = inputText,
                         isSending = isSending,
@@ -856,6 +877,7 @@ fun ChatScreen(
                         rootSize = rootSize,
                         blurredBgBitmap = blurredBgBitmap,
                         refGlassBitmaps = refGlassBitmaps,
+                        lastAssistantText = latestAssistantMsgText,
                         onInputTextChange = { inputText = it },
                         onTogglePlusToolkit = {
                             dismissInlinePopups()
@@ -958,7 +980,11 @@ fun ChatScreen(
                                 jumpToMessageById(firstMsgId)
                             } else {
                                 coroutineScope.launch {
-                                    try { listState.animateScrollToItem(0) } catch (_: Exception) {}
+                                    try {
+                                        listState.animateScrollToItem(0)
+                                    } catch (ce: kotlinx.coroutines.CancellationException) {
+                                        throw ce
+                                    } catch (_: Exception) {}
                                 }
                             }
                         },
@@ -1114,6 +1140,26 @@ fun ChatScreen(
                             onInspectSceneImage = { msg ->
                                 inspectingSceneImageMessage = msg
                             },
+                            incompleteMessageIds = incompleteMessageIds,
+                            onCompleteTruncatedMessage = { msgId ->
+                                expandedMenuMessageId = null
+                                viewModel.completeTruncatedMessage(msgId)
+                            },
+                            onRetryFailedMessage = { msgId ->
+                                expandedUserMenuMessageId = null
+                                markAwaitingNewTurnScroll()
+                                onRetryMessage?.invoke(msgId) ?: viewModel.retryMessage(msgId)
+                            },
+                            onPinMessageToVault = { msg ->
+                                expandedMenuMessageId = null
+                                expandedUserMenuMessageId = null
+                                pinningToVaultMessage = msg
+                            },
+                            onAddMessageToLorebook = { msg ->
+                                expandedMenuMessageId = null
+                                expandedUserMenuMessageId = null
+                                addingToLorebookMessage = msg
+                            },
                             modifier = Modifier.weight(1f)
                         )
                     }
@@ -1144,6 +1190,17 @@ fun ChatScreen(
                                 markAwaitingNewTurnScroll()
                                 retryFn()
                             }
+                        },
+                        onRetryWithBackupProvider = {
+                            markAwaitingNewTurnScroll()
+                            viewModel.retryWithBackupProvider()
+                        },
+                        onOpenApiSettings = {
+                            showQuickApiSettings = true
+                        },
+                        onRetryLiteraryFraming = {
+                            markAwaitingNewTurnScroll()
+                            viewModel.retryWithSoftenedPrompt(bot.id)
                         },
                         onClearError = onClearError,
                         modifier = Modifier.align(Alignment.TopCenter)
@@ -1320,10 +1377,10 @@ fun ChatScreen(
                             "Zaman çizelgesi hizalandı: Gün ${info.newDay} · $slotLabel ✨",
                             android.widget.Toast.LENGTH_SHORT
                         ).show()
-                    }.onFailure { err ->
+                    }.onFailure {
                         android.widget.Toast.makeText(
                             context,
-                            "Zaman çizelgesi düzenlenemedi: ${err.message}",
+                            "Zaman çizelgesi şu an hizalanamadı, lütfen tekrar deneyin.",
                             android.widget.Toast.LENGTH_SHORT
                         ).show()
                     }
@@ -1416,5 +1473,157 @@ fun ChatScreen(
                 ).show()
             }
         )
+    }
+
+    if (showQuickApiSettings && userSettings != null) {
+        com.example.ui.components.GlobalSettingsModal(
+            settings = userSettings,
+            onDismiss = { showQuickApiSettings = false },
+            onSaveSettings = { updated -> viewModel.updateSettings(updated) },
+            onExportData = { includeKeys -> viewModel.exportBackupJson(includeKeys) },
+            onImportData = { json, merge -> viewModel.importBackupJson(json, merge) },
+            viewModel = viewModel
+        )
+    }
+
+    pinningToVaultMessage?.let { targetMsg ->
+        val cleanPreview = remember(targetMsg.id) {
+            com.example.util.ResponseSanitizer.stripAllInternalProtocolBlocks(targetMsg.text).trim().take(360)
+        }
+        var vaultSubject by remember(targetMsg.id) {
+            mutableStateOf(
+                if (targetMsg.role == "user") bot.userCharName.ifBlank { "Kullanıcı" } else displayName
+            )
+        }
+        var vaultTitle by remember(targetMsg.id) { mutableStateOf("Sabitlenen Sahne Bilgisi") }
+        var vaultValue by remember(targetMsg.id) { mutableStateOf(cleanPreview) }
+        com.example.ui.components.MorCamDialogShell(
+            onDismissRequest = { pinningToVaultMessage = null },
+            title = "Hafızaya Sabitle (Kalıcı)",
+            subtitle = "Bu bilgi Neural Vault'a kilitlenir ve gelecekteki tüm sahnelerde korunur."
+        ) {
+            com.example.ui.components.MorCamGlassTextField(
+                value = vaultSubject,
+                onValueChange = { vaultSubject = it },
+                placeholder = "Özne / Karakter",
+                singleLine = true
+            )
+            androidx.compose.foundation.layout.Spacer(modifier = Modifier.padding(top = 8.dp))
+            com.example.ui.components.MorCamGlassTextField(
+                value = vaultTitle,
+                onValueChange = { vaultTitle = it },
+                placeholder = "Kısa Başlık",
+                singleLine = true
+            )
+            androidx.compose.foundation.layout.Spacer(modifier = Modifier.padding(top = 8.dp))
+            com.example.ui.components.MorCamGlassTextField(
+                value = vaultValue,
+                onValueChange = { vaultValue = it },
+                placeholder = "Hatırlanacak Gerçek / Not",
+                singleLine = false,
+                minHeight = 96.dp
+            )
+            androidx.compose.foundation.layout.Spacer(modifier = Modifier.padding(top = 12.dp))
+            androidx.compose.foundation.layout.Row(
+                horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(10.dp)
+            ) {
+                com.example.ui.components.MorCamCapsuleButton(
+                    text = "Vazgeç",
+                    variant = com.example.ui.components.MorCamButtonVariant.Secondary,
+                    onClick = { pinningToVaultMessage = null },
+                    modifier = Modifier.weight(1f)
+                )
+                com.example.ui.components.MorCamCapsuleButton(
+                    text = "Sabitle",
+                    variant = com.example.ui.components.MorCamButtonVariant.Primary,
+                    enabled = vaultValue.isNotBlank(),
+                    onClick = {
+                        viewModel.pinMessageSnippetToVault(
+                            botId = bot.id,
+                            subject = vaultSubject,
+                            title = vaultTitle,
+                            snippet = vaultValue
+                        ) { ok ->
+                            android.widget.Toast.makeText(
+                                context,
+                                if (ok) "📌 Neural Vault'a kalıcı olarak sabitlendi" else "Kaydedilemedi",
+                                android.widget.Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                        pinningToVaultMessage = null
+                    },
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
+    }
+
+    addingToLorebookMessage?.let { targetMsg ->
+        val cleanPreview = remember(targetMsg.id) {
+            com.example.util.ResponseSanitizer.stripAllInternalProtocolBlocks(targetMsg.text).trim().take(650)
+        }
+        var loreTitle by remember(targetMsg.id) { mutableStateOf("") }
+        var loreKeywords by remember(targetMsg.id) { mutableStateOf("") }
+        var loreContent by remember(targetMsg.id) { mutableStateOf(cleanPreview) }
+        com.example.ui.components.MorCamDialogShell(
+            onDismissRequest = { addingToLorebookMessage = null },
+            title = "Lorebook'a Hızlı Ekle",
+            subtitle = "Seçilen anahtar kelimeler geçtiğinde bu bilgi otomatik sahneye enjekte edilir."
+        ) {
+            com.example.ui.components.MorCamGlassTextField(
+                value = loreTitle,
+                onValueChange = { loreTitle = it },
+                placeholder = "Madde Başlığı (Örn: Gümüş Hançer)",
+                singleLine = true
+            )
+            androidx.compose.foundation.layout.Spacer(modifier = Modifier.padding(top = 8.dp))
+            com.example.ui.components.MorCamGlassTextField(
+                value = loreKeywords,
+                onValueChange = { loreKeywords = it },
+                placeholder = "Anahtar Kelimeler (virgülle ayırın)",
+                singleLine = true
+            )
+            androidx.compose.foundation.layout.Spacer(modifier = Modifier.padding(top = 8.dp))
+            com.example.ui.components.MorCamGlassTextField(
+                value = loreContent,
+                onValueChange = { loreContent = it },
+                placeholder = "Ansiklopedi İçeriği",
+                singleLine = false,
+                minHeight = 96.dp
+            )
+            androidx.compose.foundation.layout.Spacer(modifier = Modifier.padding(top = 12.dp))
+            androidx.compose.foundation.layout.Row(
+                horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(10.dp)
+            ) {
+                com.example.ui.components.MorCamCapsuleButton(
+                    text = "Vazgeç",
+                    variant = com.example.ui.components.MorCamButtonVariant.Secondary,
+                    onClick = { addingToLorebookMessage = null },
+                    modifier = Modifier.weight(1f)
+                )
+                com.example.ui.components.MorCamCapsuleButton(
+                    text = "Kaydet",
+                    variant = com.example.ui.components.MorCamButtonVariant.Primary,
+                    enabled = loreTitle.isNotBlank() && loreContent.isNotBlank(),
+                    onClick = {
+                        viewModel.quickAddLorebookEntryForBot(
+                            botId = bot.id,
+                            botName = displayName,
+                            title = loreTitle,
+                            keywords = loreKeywords,
+                            content = loreContent
+                        ) { ok ->
+                            android.widget.Toast.makeText(
+                                context,
+                                if (ok) "📖 Lorebook'a eklendi ve bu bota bağlandı" else "Kaydedilemedi",
+                                android.widget.Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                        addingToLorebookMessage = null
+                    },
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
     }
 }
