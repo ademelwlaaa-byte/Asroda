@@ -1110,4 +1110,516 @@ class CastMemberManager(
             normalizedTurkishRoles = normalizedRoles
         )
     }
+
+    private data class AggregatedCastCandidate(
+        var canonicalName: String,
+        var role: String,
+        var mentionCount: Int,
+        var strongHitCount: Int,
+        var hasDirectDialogue: Boolean,
+        var bestCueSnippet: String,
+        var lastMessageIndex: Int,
+        val aliases: MutableSet<String> = linkedSetOf(),
+        var fromExplicitTag: Boolean = false
+    )
+
+    /**
+     * Tüm sohbet mesajlarını (mesaj #1'den son mesaja) kronolojik olarak tarayıp:
+     * 1. Eski sürümlerin kaçırdığı önemli yan karakterleri algılar ve kadroya ekler.
+     * 2. Yarım kalan tek kelimeli isimleri tam ada yükseltir, eksik rol/ilişki/yaş/açıklamaları doldurur.
+     * 3. Otomatik eklenmiş figüran, mekan/kurum yanlış pozitiflerini ve yinelenen kopyaları temizler.
+     * 4. Kullanıcı tarafından manuel eklenen kartları ve kara listeye alınan karakterleri %100 korur.
+     *
+     * Katman 1 (Deterministik tüm geçmiş taraması) her zaman çalışır; çevrimiçi Utility AI
+     * mevcutsa Katman 2 derin bağlamsal denetim ile karakterleri, rollerini ve ilişkilerini iyileştirir.
+     */
+    suspend fun recalibrateCastFromAllMessages(
+        botId: String,
+        allMessages: List<com.example.data.local.MessageEntity>,
+        utilityCaller: (suspend (systemPrompt: String, userPrompt: String, maxTokens: Int, timeoutMs: Long) -> String)? = null
+    ): EmochiRepository.CastRecalibrationResult? = withContext(Dispatchers.IO) {
+        val bot = botDao.getBotById(botId) ?: return@withContext null
+        clearPendingMentions(botId)
+
+        val validMessages = allMessages
+            .filter { it.status != "error" && it.text.isNotBlank() }
+            .sortedBy { it.timestamp }
+
+        // Başlangıç kadro anlık görüntüsü (eklenen / güncellenen sayısını doğru ölçmek için)
+        val beforeActive = castMemberDao.getCastMembersForBot(botId).filter { !it.isBlacklisted }
+        val beforeById = beforeActive.associateBy { it.id }
+        val beforeKeys = beforeActive.map { turkishNameKey(it.name) }.toSet()
+
+        // 0) Bot'un manuel keyCharactersJson listesindeki karakterleri aynala (kara listeye saygılı)
+        if (bot.keyCharactersJson.isNotBlank() && bot.keyCharactersJson.trim() != "[]") {
+            try {
+                val arr = JSONArray(bot.keyCharactersJson)
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val name = obj.optString("name", "").trim()
+                    val desc = obj.optString("desc", "").trim()
+                    if (name.length >= 2) {
+                        ensureKeyCharacterMirroredAsCastMember(botId, KeyCharacter(name = name, desc = desc))
+                    }
+                }
+            } catch (_: Exception) {}
+        }
+
+        val dbBlacklisted = getBlacklistedAliasTokensForBot(botId)
+        val mergedBlacklist = CastDetectorEngine.getBlacklist() + dbBlacklisted
+
+        // ── PASS 1: Mesaj #1 -> Son Mesaj kronolojik kümülatif deterministik tarama ──
+        val aggregated = linkedMapOf<String, AggregatedCastCandidate>()
+
+        fun mergeCandidate(
+            rawName: String,
+            role: String,
+            cueSnippet: String,
+            isStrong: Boolean,
+            hasDialogue: Boolean,
+            msgIdx: Int,
+            fromExplicitTag: Boolean
+        ) {
+            val cleanName = CastDetectorEngine.normalizeTurkishEntityName(cleanCharacterNameCandidate(rawName))
+            if (cleanName.length < 2) return
+            if (isMainOrUserCharacter(cleanName, bot)) return
+            if (CastDetectorEngine.isGenericBackgroundExtra(cleanName, role) ||
+                CastDetectorEngine.isNonPersonPlaceOrOrganization(cleanName)
+            ) {
+                return
+            }
+            val key = turkishNameKey(cleanName)
+            if (dbBlacklisted.contains(key) || dbBlacklisted.any { CastDetectorEngine.isLikelyAlias(cleanName, it) }) {
+                return
+            }
+
+            val cleanRole = when {
+                role.isBlank() || role == "Sahnede Konuşan Karakter" || role == "Sahnede Eyleme Geçen Karakter" -> "Yan Karakter"
+                else -> CastDetectorEngine.normalizeTurkishCastRole(role)
+            }
+
+            // Mevcut bir aday veya takma ad/tam ad eşleşmesi var mı?
+            val matchedKey = aggregated.entries.firstOrNull { (k, cand) ->
+                k == key ||
+                    CastDetectorEngine.isLikelyAlias(cleanName, cand.canonicalName) ||
+                    cand.aliases.any { CastDetectorEngine.isLikelyAlias(cleanName, it) }
+            }?.key
+
+            if (matchedKey == null) {
+                aggregated[key] = AggregatedCastCandidate(
+                    canonicalName = cleanName,
+                    role = cleanRole,
+                    mentionCount = 1,
+                    strongHitCount = if (isStrong) 1 else 0,
+                    hasDirectDialogue = hasDialogue,
+                    bestCueSnippet = cueSnippet.take(200),
+                    lastMessageIndex = msgIdx,
+                    fromExplicitTag = fromExplicitTag
+                )
+            } else {
+                val cur = aggregated[matchedKey]!!
+                cur.mentionCount += 1
+                if (isStrong) cur.strongHitCount += 1
+                if (hasDialogue) cur.hasDirectDialogue = true
+                if (fromExplicitTag) cur.fromExplicitTag = true
+                if (msgIdx > cur.lastMessageIndex) cur.lastMessageIndex = msgIdx
+                if (cur.role == "Yan Karakter" && cleanRole != "Yan Karakter") {
+                    cur.role = cleanRole
+                }
+                if (cueSnippet.length > cur.bestCueSnippet.length) {
+                    cur.bestCueSnippet = cueSnippet.take(200)
+                }
+
+                // Tek kelimeli ismi tam ada terfi ettir ("Ali" -> "Ali Yılmaz")
+                val oldTokens = cur.canonicalName.split(WHITESPACE_SPLIT_REGEX).filter { it.isNotBlank() }
+                val newTokens = cleanName.split(WHITESPACE_SPLIT_REGEX).filter { it.isNotBlank() }
+                if (newTokens.size in 2..3 && newTokens.size > oldTokens.size && CastDetectorEngine.isLikelyAlias(cur.canonicalName, cleanName)) {
+                    cur.aliases.add(cur.canonicalName)
+                    cur.canonicalName = cleanName
+                    if (key != matchedKey) {
+                        aggregated.remove(matchedKey)
+                        aggregated[key] = cur
+                    }
+                } else if (turkishNameKey(cleanName) != turkishNameKey(cur.canonicalName)) {
+                    cur.aliases.add(cleanName)
+                }
+            }
+        }
+
+        var lastUserClean = ""
+        validMessages.forEachIndexed { idx, msg ->
+            // Ham asistan yanıtında açık [CAST_MEMBER: ...] etiketlerini yakala
+            if (msg.role == "assistant") {
+                for (match in CAST_TAG_REGEX.findAll(msg.text)) {
+                    val tagName = match.groupValues[1]
+                    val tagRole = match.groupValues.getOrNull(2)?.trim().orEmpty().ifBlank { "Yan Karakter" }
+                    mergeCandidate(
+                        rawName = tagName,
+                        role = tagRole,
+                        cueSnippet = com.example.util.ResponseSanitizer
+                            .stripAllInternalProtocolBlocks(msg.text)
+                            .trim()
+                            .take(200),
+                        isStrong = true,
+                        hasDialogue = true,
+                        msgIdx = idx,
+                        fromExplicitTag = true
+                    )
+                }
+            }
+
+            val cleanText = com.example.util.ResponseSanitizer
+                .stripAllInternalProtocolBlocks(msg.text)
+                .trim()
+            if (cleanText.isBlank()) return@forEachIndexed
+            if (com.example.util.UserSentimentAnalyzer.isPureOocMessage(cleanText)) return@forEachIndexed
+
+            if (msg.role == "user") {
+                lastUserClean = cleanText
+            }
+            val scanContext = if (msg.role == "assistant" && lastUserClean.isNotBlank()) {
+                "$lastUserClean\n$cleanText"
+            } else {
+                cleanText
+            }
+            val hits = CastDetectorEngine.detectCandidates(
+                combinedText = cleanText,
+                blacklist = mergedBlacklist
+            )
+            for (hit in hits) {
+                val isStrong = hit.signalStrength == CastDetectorEngine.SignalStrength.STRONG
+                val sig = if (isStrong) {
+                    CastDetectorEngine.scoreNarrativeSignificance(
+                        candidateName = hit.canonicalName,
+                        fullTurnText = scanContext,
+                        userQuery = if (msg.role == "user") cleanText else lastUserClean,
+                        appearanceCount = 1,
+                        inferredRole = hit.role
+                    )
+                } else null
+                if (sig != null && sig.decision == CastDetectorEngine.CastDecision.REJECT && !sig.hasDirectDialogue) {
+                    continue
+                }
+                mergeCandidate(
+                    rawName = hit.canonicalName,
+                    role = hit.role,
+                    cueSnippet = hit.cueSnippet.ifBlank { cleanText.take(200) },
+                    isStrong = isStrong,
+                    hasDialogue = sig?.hasDirectDialogue == true || hit.role == "Sahnede Konuşan Karakter",
+                    msgIdx = idx,
+                    fromExplicitTag = false
+                )
+            }
+        }
+
+        // Kümülatif önemi geçen yerel adayları kaydet / yükselt
+        val existingCastPass1 = castMemberDao.getCastMembersForBot(botId).filter { !it.isBlacklisted }
+        for (cand in aggregated.values) {
+            val matchedExisting = existingCastPass1.firstOrNull { member ->
+                turkishNameKey(member.name) == turkishNameKey(cand.canonicalName) ||
+                    CastDetectorEngine.matchesMemberOrAlias(cand.canonicalName, cand.aliases.toList(), member)
+            }
+            val qualifies = cand.fromExplicitTag ||
+                matchedExisting != null ||
+                cand.strongHitCount >= 2 ||
+                cand.mentionCount >= 3 ||
+                (cand.strongHitCount >= 1 && cand.hasDirectDialogue && cand.mentionCount >= 2) ||
+                (cand.strongHitCount >= 1 && cand.hasDirectDialogue && cand.role != "Yan Karakter")
+
+            if (!qualifies) continue
+
+            if (matchedExisting != null) {
+                val existingTokens = matchedExisting.name.trim().split(WHITESPACE_SPLIT_REGEX).filter { it.isNotBlank() }
+                val newTokens = cand.canonicalName.trim().split(WHITESPACE_SPLIT_REGEX).filter { it.isNotBlank() }
+                if (newTokens.size in 2..3 &&
+                    newTokens.size > existingTokens.size &&
+                    CastDetectorEngine.isLikelyAlias(matchedExisting.name, cand.canonicalName)
+                ) {
+                    promoteCanonicalNameAcrossTables(
+                        botId = botId,
+                        existingName = matchedExisting.name,
+                        newFullName = cand.canonicalName,
+                        aliases = cand.aliases.toList(),
+                        role = if (cand.role == "Yan Karakter") "" else cand.role,
+                        note = cand.bestCueSnippet.take(160),
+                        messageIndex = cand.lastMessageIndex
+                    )
+                } else {
+                    val mergedMultiRole = CastDetectorEngine.mergeStoredAliases(
+                        existingMultiRoleJson = matchedExisting.multiRoleJson,
+                        newAliases = cand.aliases.toList(),
+                        canonicalName = matchedExisting.name
+                    )
+                    val curRoleClean = CastDetectorEngine.normalizeTurkishCastRole(matchedExisting.role)
+                    val upgradedRole = if ((curRoleClean.isBlank() || curRoleClean == "Yan Karakter") && cand.role != "Yan Karakter") {
+                        cand.role
+                    } else {
+                        curRoleClean.ifBlank { "Yan Karakter" }
+                    }
+                    val targetCount = maxOf(matchedExisting.appearanceCount, cand.mentionCount)
+                    val upgradedImp = when {
+                        targetCount >= 6 -> maxOf(matchedExisting.importanceScore, 90)
+                        targetCount >= 3 -> maxOf(matchedExisting.importanceScore, 80)
+                        else -> maxOf(matchedExisting.importanceScore, 65)
+                    }.coerceIn(0, 100)
+                    castMemberDao.updateCastMember(
+                        matchedExisting.copy(
+                            role = upgradedRole,
+                            appearanceCount = targetCount,
+                            importanceScore = upgradedImp,
+                            pendingUserConfirmation = if (targetCount >= 2 || cand.fromExplicitTag) false else matchedExisting.pendingUserConfirmation,
+                            multiRoleJson = mergedMultiRole,
+                            lastSceneContext = matchedExisting.lastSceneContext.ifBlank { cand.bestCueSnippet.take(200) }
+                        )
+                    )
+                }
+            } else {
+                val computedConfidence = when {
+                    cand.fromExplicitTag -> 92
+                    cand.strongHitCount >= 3 || cand.mentionCount >= 4 -> 90
+                    cand.strongHitCount >= 2 || cand.mentionCount >= 3 -> 82
+                    else -> 76
+                }
+                ensureSideCharacterRegistered(
+                    botId = botId,
+                    rawCharacterName = cand.canonicalName,
+                    role = cand.role,
+                    cueSentence = cand.bestCueSnippet,
+                    bot = bot,
+                    confidence = computedConfidence,
+                    pendingConfirmation = false,
+                    aliases = cand.aliases.toList(),
+                    currentMessageIndex = cand.lastMessageIndex
+                )
+                // Gerçek kümülatif görünme sayısını da yansıt
+                val inserted = castMemberDao.findByName(botId, cand.canonicalName)
+                if (inserted != null && cand.mentionCount > inserted.appearanceCount) {
+                    val imp = when {
+                        cand.mentionCount >= 6 -> maxOf(inserted.importanceScore, 90)
+                        cand.mentionCount >= 3 -> maxOf(inserted.importanceScore, 80)
+                        else -> inserted.importanceScore
+                    }.coerceIn(0, 100)
+                    castMemberDao.updateCastMember(
+                        inserted.copy(
+                            appearanceCount = cand.mentionCount,
+                            importanceScore = imp,
+                            pendingUserConfirmation = false
+                        )
+                    )
+                }
+            }
+        }
+
+        // ── PASS 2: Çevrimiçi Hibrit Utility AI Derin Karakter Denetimi & Zenginleştirme ──
+        var usedAi = false
+        var aiRemovedCount = 0
+        var aiSummaryNote = ""
+
+        if (utilityCaller != null && validMessages.isNotEmpty()) {
+            try {
+                val currentCastSnapshot = castMemberDao.getCastMembersForBot(botId).filter { !it.isBlacklisted }
+                val localTopCandidates = aggregated.values
+                    .sortedByDescending { it.mentionCount * 3 + it.strongHitCount * 2 }
+                    .take(20)
+                    .map { "${it.canonicalName} (${it.mentionCount}x)" }
+
+                val digest = buildCastAuditDigest(
+                    bot = bot,
+                    messages = validMessages,
+                    currentCast = currentCastSnapshot,
+                    localCandidates = localTopCandidates
+                )
+                val systemPrompt = buildString {
+                    appendLine("Sen Asroda'nın tüm sohbet geçmişi karakter kadrosu denetçisi ve tamir motorusun.")
+                    appendLine("Sana verilen sohbetin tamamını (başlangıç, orta ve son sahneler) inceleyip eksik kalmış önemli karakterleri ekle, mevcut karakterlerin tam adını/rolünü/ilişkisini/yaşını düzelt ve yanlış eklenmiş figüran veya mekan adlarını ayıkla.")
+                    appendLine("KRİTİK KURALLAR:")
+                    appendLine("1. Yalnızca GERÇEK ÖZEL İSMİ olan, hikâyede doğrudan etkileşime giren, tekrar anılan veya olay örgüsü için önemli yan karakterleri \"cast_new\" dizisine al (\"is_person\": true).")
+                    appendLine("2. Ana bot (${bot.aiName.ifBlank { bot.universeName }}) ve kullanıcı karakterini (${bot.userCharName.ifBlank { "Kullanıcı" }}) ASLA ekleme.")
+                    appendLine("3. Tek sahnelik isimsiz figüranları (garson, taksici, polis, bekçi, koruma, şoför, kasiyer, adam, kadın), benzetmeleri ('Einstein gibi'), şehir/okul/bina/kurum adlarını ve nesneleri ASLA cast_new'e alma; mevcut kadroda yanlışlıkla yer alanları \"rejected\" dizisine yaz.")
+                    appendLine("4. Türkçe çekim eklerini soyup kanonik ad yaz ('Leyla'nın' -> 'Leyla', 'Kerem'i' -> 'Kerem').")
+                    appendLine("5. \"role\", \"relation\" ve \"note\" alanları KESİNLİKLE %100 DOĞAL TÜRKÇE olmalıdır (İngilizce etiket YASAK).")
+                    appendLine("6. Mevcut kadroda tek adla duran karakterin tam adı/soyadı, mesleği/rolü, ilişkisi, yaşı veya kısa özelliği geçmişte geçtiyse \"cast_updates\" dizisine yaz.")
+                    appendLine("SADECE geçerli tek bir JSON nesnesi döndür, başka hiçbir açıklama veya markdown ekleme:")
+                    append("""{"cast_new":[{"name":"Ali Yılmaz","is_person":true,"aliases":["Komiser Ali"],"role":"Komiser","relation":"eski dost","age":34,"in_scene":true}],"cast_updates":[{"old_name":"Selin","new_name":"Selin Kaya","aliases":[],"role":"Doktor","relation":"yakın arkadaş","age":27,"note":"Kısa Türkçe özet"}],"rejected":["Galata","garson"],"summary":"Kısa Türkçe özet"}""")
+                }
+
+                val rawAi = utilityCaller(systemPrompt, digest, 950, 18_000L)
+                val parsed = CastDetectorEngine.parseMicroAiCastResponse(rawAi, maxItems = 24)
+                if (parsed != null) {
+                    // Özet notu varsa al
+                    try {
+                        val cleanedRaw = rawAi.trim()
+                        val s = cleanedRaw.indexOf('{')
+                        val e = cleanedRaw.lastIndexOf('}')
+                        if (s >= 0 && e > s) {
+                            aiSummaryNote = org.json.JSONObject(cleanedRaw.substring(s, e + 1))
+                                .optString("summary", "")
+                                .trim()
+                                .take(140)
+                        }
+                    } catch (_: Exception) {}
+
+                    val sanitized = CastDetectorEngine.sanitizeMicroAiCastResponse(
+                        response = parsed,
+                        botName = bot.aiName.ifBlank { bot.universeName },
+                        userCharName = bot.userCharName,
+                        blacklist = mergedBlacklist,
+                        blacklistedDbNames = dbBlacklisted
+                    )
+                    applyMicroAiCastExtractionResult(
+                        botId = botId,
+                        result = sanitized,
+                        bot = bot,
+                        sceneContext = validMessages.lastOrNull()?.text.orEmpty().take(200),
+                        currentMessageIndex = validMessages.size
+                    )
+
+                    // AI tarafından açıkça "rejected" olarak işaretlenen SADECE otomatik ekli yanlış pozitifleri temizle
+                    if (sanitized.rejected.isNotEmpty()) {
+                        val postAiCast = castMemberDao.getCastMembersForBot(botId).filter { !it.isBlacklisted }
+                        for (member in postAiCast) {
+                            if (!member.isAutoAdded) continue // Manuel kartlara ASLA dokunma!
+                            val memberKey = turkishNameKey(member.name)
+                            val isRejectedByAi = memberKey in sanitized.rejected
+                            // Tekrar tekrar güçlü biçimde geçen (appearanceCount >= 4) veya açık etiketten gelen gerçek karakterleri korumaya al
+                            val clearlyNonPerson = CastDetectorEngine.isGenericBackgroundExtra(member.name, member.role) ||
+                                CastDetectorEngine.isNonPersonPlaceOrOrganization(member.name)
+                            if (isRejectedByAi && (clearlyNonPerson || member.appearanceCount <= 2)) {
+                                castMemberDao.deleteCastMember(member.id)
+                                emotionDao.deleteByCharacterName(botId, member.name)
+                                aiRemovedCount++
+                            }
+                        }
+                    }
+                    usedAi = true
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Exception) {
+                // Çevrimdışı veya sağlayıcı hatası -> Katman 1 deterministik sonuç korunur
+                usedAi = false
+            }
+        }
+
+        // ── PASS 3: Öz-Onarım Denetimi, Tekilleştirme, Duygu & Yaş Senkronizasyonu ──
+        val cleanupReport = auditAndCleanCastForBot(botId)
+
+        // Tüm aktif karakterlerin duygu kaydı olduğundan ve yüksek güvenli eski karakterlerin onay beklememesinden emin ol
+        val afterActive = castMemberDao.getCastMembersForBot(botId).filter { !it.isBlacklisted }
+        for (member in afterActive) {
+            if (member.isAutoAdded && member.pendingUserConfirmation &&
+                (member.appearanceCount >= 2 || member.detectionConfidence >= 75)
+            ) {
+                castMemberDao.updateCastMember(member.copy(pendingUserConfirmation = false))
+            }
+            val emo = emotionDao.getEmotionForCharacter(botId, member.name)
+            if (emo == null) {
+                val baseState = EmotionState.calculateBaselineEmotionState(
+                    aiName = member.name,
+                    personality = member.role,
+                    scenario = member.description.ifBlank { member.lastSceneContext }
+                )
+                emotionDao.insertOrUpdate(
+                    CharacterEmotionEntity(
+                        botId = botId,
+                        characterName = member.name,
+                        emotionState = baseState.toJson()
+                    )
+                )
+            }
+        }
+
+        if (bot.hasExplicitStoryDate && bot.storyCalendarDate.isNotBlank()) {
+            updateCastMembersAgeForBot(botId, bot.storyCalendarDate)
+        }
+
+        val finalActive = castMemberDao.getCastMembersForBot(botId).filter { !it.isBlacklisted }
+        val addedCount = finalActive.count { member ->
+            member.id !in beforeById && turkishNameKey(member.name) !in beforeKeys
+        }
+        val updatedCount = finalActive.count { member ->
+            val prev = beforeById[member.id] ?: return@count false
+            prev.name != member.name ||
+                prev.role != member.role ||
+                prev.secondaryRole != member.secondaryRole ||
+                prev.description != member.description ||
+                prev.currentAge != member.currentAge ||
+                prev.pendingUserConfirmation != member.pendingUserConfirmation
+        }
+
+        EmochiRepository.CastRecalibrationResult(
+            scannedMessageCount = validMessages.size,
+            addedCount = addedCount,
+            updatedCount = updatedCount,
+            removedFalsePositives = cleanupReport.removedFalsePositives + aiRemovedCount,
+            mergedDuplicates = cleanupReport.mergedDuplicates,
+            normalizedRoles = cleanupReport.normalizedTurkishRoles,
+            totalActiveCastCount = finalActive.size,
+            usedAi = usedAi,
+            summaryNote = aiSummaryNote
+        )
+    }
+
+    private fun buildCastAuditDigest(
+        bot: BotEntity,
+        messages: List<com.example.data.local.MessageEntity>,
+        currentCast: List<CastMemberEntity>,
+        localCandidates: List<String>
+    ): String {
+        val sb = StringBuilder()
+        sb.appendLine("BOT: ${bot.aiName.ifBlank { bot.universeName }} | MOD: ${bot.mode} | KULLANICI: ${bot.userCharName.ifBlank { "Kullanıcı" }}")
+        if (bot.scenario.isNotBlank()) {
+            sb.appendLine("SENARYO ÖZETİ: ${bot.scenario.trim().take(420)}")
+        }
+        if (currentCast.isNotEmpty()) {
+            val castSummary = currentCast.take(30).joinToString("; ") { m ->
+                val tag = if (m.isAutoAdded) "oto" else "manuel"
+                val rel = if (m.secondaryRole.isNotBlank()) "/${m.secondaryRole}" else ""
+                "${m.name} [${m.role}$rel, ${m.appearanceCount}x, $tag]"
+            }
+            sb.appendLine("MEVCUT KADRO: $castSummary")
+        }
+        if (localCandidates.isNotEmpty()) {
+            sb.appendLine("YEREL TARAMA ADAYLARI: ${localCandidates.joinToString(", ")}")
+        }
+
+        // Mesajları kronolojik olarak akıllı örnekle: başlangıç + orta + son sahneler (~6200 karakter bütçe)
+        val total = messages.size
+        val selectedIndices = linkedSetOf<Int>()
+        if (total <= 40) {
+            for (i in 0 until total) selectedIndices.add(i)
+        } else {
+            // İlk 8 mesaj (tanıtım/açılış)
+            for (i in 0 until minOf(8, total)) selectedIndices.add(i)
+            // Son 14 mesaj (güncel sahne)
+            for (i in (total - 14).coerceAtLeast(0) until total) selectedIndices.add(i)
+            // Orta aralıktan eşit aralıklı + diyalog/isim yoğunluklu 18 mesaj
+            val midStart = 8
+            val midEnd = (total - 14).coerceAtLeast(midStart)
+            val midCount = midEnd - midStart
+            if (midCount > 0) {
+                val step = maxOf(1, midCount / 18)
+                var i = midStart
+                while (i < midEnd && selectedIndices.size < 40) {
+                    selectedIndices.add(i)
+                    i += step
+                }
+            }
+        }
+
+        sb.appendLine("SOHBET ÖZETİ (Toplam $total mesaj):")
+        val maxBodyChars = 6400
+        for (idx in selectedIndices.sorted()) {
+            if (sb.length >= maxBodyChars) break
+            val msg = messages[idx]
+            val clean = com.example.util.ResponseSanitizer
+                .stripAllInternalProtocolBlocks(msg.text)
+                .replace(Regex("""\s+"""), " ")
+                .trim()
+            if (clean.isBlank() || com.example.util.UserSentimentAnalyzer.isPureOocMessage(clean)) continue
+            val speaker = if (msg.role == "user") "K" else "A"
+            sb.appendLine("#${idx + 1}[$speaker]: ${clean.take(240)}")
+        }
+        return sb.toString()
+    }
 }

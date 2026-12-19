@@ -395,7 +395,7 @@ class Systems20_22_23_TenOutOfTenTest {
 
         assertTrue("Düşünme bloğu sırasında isThinking=true olmalı", sawThinkingTrue)
         assertFalse("Akış sonunda isThinking=false olmalı", sanitizer.isThinking)
-        assertEquals("Kullanıcıya yalnızca temiz anlatım akmalı", "Merhaba dostum ", sanitizer.visibleText)
+        assertEquals("Kullanıcıya yalnızca temiz anlatım akmalı", "Merhaba dostum", sanitizer.visibleText)
         assertTrue("Ham metin STATE_JSON etiketini işlem için korumalı", sanitizer.rawFullText.contains("[[STATE_JSON {\"dom\":\"mutlu\"}]]"))
     }
 

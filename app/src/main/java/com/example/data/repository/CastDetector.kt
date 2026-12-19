@@ -1186,7 +1186,7 @@ JSON ŞEMASI:
      * Parses a Micro-AI JSON string (either standalone or embedded in unified curator JSON)
      * into [MicroAiCastResponse]. Returns null if JSON is invalid.
      */
-    fun parseMicroAiCastResponse(rawJson: String): MicroAiCastResponse? {
+    fun parseMicroAiCastResponse(rawJson: String, maxItems: Int = 8): MicroAiCastResponse? {
         if (rawJson.isBlank()) return null
         val cleaned = rawJson.trim()
             .replace(JSON_FENCE_REGEX, "")
@@ -1197,7 +1197,7 @@ JSON ŞEMASI:
         if (start < 0 || end <= start) return null
         return try {
             val obj = JSONObject(cleaned.substring(start, end + 1))
-            parseMicroAiCastFromJsonObject(obj)
+            parseMicroAiCastFromJsonObject(obj, maxItems = maxItems)
         } catch (ce: CancellationException) {
             throw ce
         } catch (_: Exception) {
@@ -1205,7 +1205,8 @@ JSON ŞEMASI:
         }
     }
 
-    fun parseMicroAiCastFromJsonObject(obj: JSONObject): MicroAiCastResponse? {
+    fun parseMicroAiCastFromJsonObject(obj: JSONObject, maxItems: Int = 8): MicroAiCastResponse? {
+        val safeMax = maxItems.coerceIn(1, 40)
         val castArr = obj.optJSONArray("cast") ?: obj.optJSONArray("cast_new")
         val updatesArr = obj.optJSONArray("cast_updates")
         val rejArr = obj.optJSONArray("rejected")
@@ -1213,7 +1214,7 @@ JSON ŞEMASI:
 
         val members = mutableListOf<MicroAiCastMemberDto>()
         if (castArr != null) {
-            for (i in 0 until minOf(castArr.length(), 8)) {
+            for (i in 0 until minOf(castArr.length(), safeMax)) {
                 val item = castArr.optJSONObject(i) ?: continue
                 val name = safeOptString(item, "name")
                 if (name.isBlank()) continue
@@ -1248,7 +1249,7 @@ JSON ŞEMASI:
 
         val updates = mutableListOf<MicroAiCastUpdateDto>()
         if (updatesArr != null) {
-            for (i in 0 until minOf(updatesArr.length(), 8)) {
+            for (i in 0 until minOf(updatesArr.length(), safeMax)) {
                 val item = updatesArr.optJSONObject(i) ?: continue
                 val existingName = safeOptString(item, "existing_name")
                     .ifBlank { safeOptString(item, "old_name") }
@@ -1287,7 +1288,7 @@ JSON ŞEMASI:
 
         val rejected = mutableListOf<String>()
         if (rejArr != null) {
-            for (i in 0 until minOf(rejArr.length(), 16)) {
+            for (i in 0 until minOf(rejArr.length(), safeMax * 2)) {
                 val r = safeOptArrayString(rejArr, i)
                 if (r.isNotBlank()) rejected.add(r)
             }

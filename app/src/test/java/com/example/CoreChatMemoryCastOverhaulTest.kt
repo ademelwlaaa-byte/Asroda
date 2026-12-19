@@ -435,7 +435,7 @@ class CoreChatMemoryCastOverhaulTest {
         )
         chunks.forEach { sanitizer.append(it) }
         sanitizer.finish()
-        assertEquals("Merhaba [fısıldayarak] gel.  ", sanitizer.visibleText)
+        assertEquals("Merhaba [fısıldayarak] gel.", sanitizer.visibleText)
         assertFalse(sanitizer.isThinking)
 
         // ResponseSanitizer: strips <thought>, stray [[STATE_JSON]], and AI: prefix

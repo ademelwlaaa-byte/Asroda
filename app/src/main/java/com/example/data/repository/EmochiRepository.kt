@@ -807,6 +807,18 @@ class EmochiRepository(
         val reason: String
     )
 
+    data class CastRecalibrationResult(
+        val scannedMessageCount: Int,
+        val addedCount: Int,
+        val updatedCount: Int,
+        val removedFalsePositives: Int,
+        val mergedDuplicates: Int,
+        val normalizedRoles: Int,
+        val totalActiveCastCount: Int,
+        val usedAi: Boolean,
+        val summaryNote: String = ""
+    )
+
     data class EmotionalRegulationOutput(
         val isRegulationActive: Boolean,
         val rawDelta: Int,
@@ -2224,6 +2236,32 @@ class EmochiRepository(
 
     suspend fun updateCastMembersAgeForBot(botId: String, currentStoryCalendarDateStr: String) =
         managers.castMemberManager.updateCastMembersAgeForBot(botId, currentStoryCalendarDateStr)
+
+    suspend fun recalibrateCastFromAllMessages(
+        botId: String
+    ): CastRecalibrationResult? {
+        val allMessages = messageDao.getMessagesForBotList(botId)
+        val settings = getOrCreateSettings()
+        val result = managers.castMemberManager.recalibrateCastFromAllMessages(
+            botId = botId,
+            allMessages = allMessages,
+            utilityCaller = { sysPrompt, userPrompt, maxTokens, timeoutMs ->
+                callUtilityLlm(
+                    settings = settings,
+                    systemPrompt = sysPrompt,
+                    userMessage = userPrompt,
+                    botId = botId,
+                    maxTokens = maxTokens,
+                    timeoutMs = timeoutMs
+                )
+            }
+        )
+        if (result != null) {
+            managers.memoryRetrievalManager.invalidateBotCache(botId)
+            autoBackupToStorage()
+        }
+        return result
+    }
 
     // ── WorldStateManager Delegations ────────────────────────────────────────
 

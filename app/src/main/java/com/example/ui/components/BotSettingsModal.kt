@@ -293,6 +293,8 @@ fun BotSettingsModal(
     var showReanalyzeBaselineConfirm by remember { mutableStateOf(false) }
     var isReanalyzingBaseline by remember { mutableStateOf(false) }
     val isRecalibratingTimeline by viewModel.isRecalibratingTimeline.collectAsStateWithLifecycle()
+    val isRecalibratingCast by viewModel.isRecalibratingCast.collectAsStateWithLifecycle()
+    var castRecalibrationSummary by remember(bot.id) { mutableStateOf<String?>(null) }
     var recalibratedStoryDayOverride by remember(bot.id) { mutableStateOf<Long?>(null) }
     var recalibratedCalendarOverride by remember(bot.id) { mutableStateOf<String?>(null) }
     var recalibratedSceneTimeOverride by remember(bot.id) { mutableStateOf<String?>(null) }
@@ -324,6 +326,41 @@ fun BotSettingsModal(
         val cast = viewModel.getCastMembersForBot(bot.id).filter { !it.isBlacklisted }
         allCastMembers.value = cast
         autoDetectedCast.value = cast.filter { it.isAutoAdded }
+    }
+
+    val triggerCastRecalibration: () -> Unit = {
+        if (!isRecalibratingCast) {
+            viewModel.recalibrateCastFromAllMessages(bot.id) { res ->
+                res.onSuccess { info ->
+                    coroutineScope.launch {
+                        val fresh = viewModel.getCastMembersForBot(bot.id).filter { !it.isBlacklisted }
+                        allCastMembers.value = fresh
+                        autoDetectedCast.value = fresh.filter { it.isAutoAdded }
+                    }
+                    val modeTag = if (info.usedAi) "Hibrit AI" else "Yerel Tarama"
+                    val cleanedTotal = info.removedFalsePositives + info.mergedDuplicates
+                    val summaryLine = buildString {
+                        append("${info.scannedMessageCount} mesaj tarandı")
+                        append(" · +${info.addedCount} yeni")
+                        if (info.updatedCount > 0) append(" · ${info.updatedCount} güncellendi")
+                        if (cleanedTotal > 0) append(" · $cleanedTotal temizlendi")
+                        append(" · Toplam ${info.totalActiveCastCount} karakter ($modeTag)")
+                    }
+                    castRecalibrationSummary = summaryLine
+                    Toast.makeText(
+                        context,
+                        "Kadro düzenlendi: $summaryLine ✨",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }.onFailure {
+                    Toast.makeText(
+                        context,
+                        "Karakter kadrosu şu an taranamadı, lütfen tekrar deneyin.",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
+        }
     }
 
     // Zero-permission Photo Picker -> 256x256 Micro-WebP (~15 KB Base64, EXIF + OOM safe)
@@ -1422,6 +1459,39 @@ fun BotSettingsModal(
                                     .testTag("bot_settings_recalibrate_timeline_btn")
                             )
 
+                            Spacer(modifier = Modifier.height(8.dp))
+
+                            // Yeni Sürüm: Tüm mesajları tarayarak eksik karakterleri ekle, rollerini/isimlerini düzelt ve sahteleri temizle
+                            MorCamIconChoicePill(
+                                icon = Icons.Default.AutoAwesome,
+                                label = if (isRecalibratingCast) {
+                                    "Karakterler Tüm Mesajlardan Taranıyor..."
+                                } else {
+                                    "Karakterleri Tüm Mesajlara Göre Tara & Düzelt (Yeni Sürüm)"
+                                },
+                                isSelected = isRecalibratingCast,
+                                onClick = triggerCastRecalibration,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("bot_settings_recalibrate_cast_btn")
+                            )
+
+                            castRecalibrationSummary?.let { summaryText ->
+                                Spacer(modifier = Modifier.height(6.dp))
+                                Text(
+                                    text = "✦ $summaryText",
+                                    fontFamily = InterFontFamily,
+                                    fontSize = 11.sp,
+                                    color = Color(0xFFD8B4FE),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(Color(0x281A0B36))
+                                        .border(0.7.dp, Color(0x55C084FC), RoundedCornerShape(10.dp))
+                                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                                )
+                            }
+
                             MorCamHairlineDivider()
 
                             // Sistem #22: Active Sensitive Triggers & Open Emotional Reappraisals
@@ -1692,6 +1762,35 @@ fun BotSettingsModal(
                                                     nextList.add(KeyCharacter(name = "", desc = ""))
                                                     charList = nextList
                                                 }
+                                            )
+                                        }
+
+                                        MorCamIconChoicePill(
+                                            icon = Icons.Default.AutoAwesome,
+                                            label = if (isRecalibratingCast) {
+                                                "Karakterler Tüm Mesajlardan Taranıyor..."
+                                            } else {
+                                                "Karakterleri Tüm Mesajlara Göre Tara & Düzelt (Yeni Sürüm)"
+                                            },
+                                            isSelected = isRecalibratingCast,
+                                            onClick = triggerCastRecalibration,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .testTag("bot_settings_kadro_recalibrate_cast_btn")
+                                        )
+
+                                        castRecalibrationSummary?.let { summaryText ->
+                                            Text(
+                                                text = "✦ $summaryText",
+                                                fontFamily = InterFontFamily,
+                                                fontSize = 11.sp,
+                                                color = Color(0xFFD8B4FE),
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .clip(RoundedCornerShape(10.dp))
+                                                    .background(Color(0x281A0B36))
+                                                    .border(0.7.dp, Color(0x55C084FC), RoundedCornerShape(10.dp))
+                                                    .padding(horizontal = 10.dp, vertical = 6.dp)
                                             )
                                         }
 
@@ -2609,7 +2708,14 @@ fun BotSettingsModal(
             keyCharacters = charList,
             castMembers = allCastMembers.value,
             initialSelectedCharacter = emotionStudioInitialChar,
-            onDismiss = { showEmotionControlModal = false },
+            onDismiss = {
+                showEmotionControlModal = false
+                coroutineScope.launch {
+                    val fresh = viewModel.getCastMembersForBot(bot.id).filter { !it.isBlacklisted }
+                    allCastMembers.value = fresh
+                    autoDetectedCast.value = fresh.filter { it.isAutoAdded }
+                }
+            },
             onSaveBotEmotion = { newEmotionJson ->
                 localEmotionState = EmotionState.fromJson(newEmotionJson)
             },

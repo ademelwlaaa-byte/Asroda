@@ -31,8 +31,10 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.Tune
+import android.widget.Toast
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -41,9 +43,14 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.launch
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
@@ -335,6 +342,9 @@ fun CharacterEmotionControlModal(
     var selectedTab by remember(bot.id, initialSelectedCharacter) { mutableStateOf(initialSelectedCharacter) }
     var activeSection by remember { mutableStateOf("mood") }
     val viewModel: com.example.ui.viewmodel.EmochiViewModel = androidx.lifecycle.viewmodel.compose.viewModel()
+    val context = LocalContext.current
+    val coroutineScope = rememberCoroutineScope()
+    val isRecalibratingCast by viewModel.isRecalibratingCast.collectAsStateWithLifecycle()
     var emotionHistory by remember(bot.id) { mutableStateOf<List<com.example.data.local.EmotionHistoryEntity>>(emptyList()) }
     var historyLoaded by remember(bot.id) { mutableStateOf(false) }
     var loadedCastMembers by remember(bot.id) { mutableStateOf<List<com.example.data.local.CastMemberEntity>>(emptyList()) }
@@ -446,13 +456,65 @@ fun CharacterEmotionControlModal(
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
             // Character Tabs
-            Text(
-                text = "Karakterler (${allCharTabs.size})",
-                fontFamily = InterFontFamily,
-                color = MorCamTokens.LavenderMuted,
-                fontSize = 11.sp,
-                modifier = Modifier.padding(bottom = 6.dp)
-            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 6.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Karakterler (${allCharTabs.size})",
+                    fontFamily = InterFontFamily,
+                    color = MorCamTokens.LavenderMuted,
+                    fontSize = 11.sp,
+                    modifier = Modifier.weight(1f)
+                )
+                MorCamChipPill(
+                    label = if (isRecalibratingCast) "Taranıyor..." else "Kadroyu Düzelt",
+                    selected = isRecalibratingCast,
+                    icon = Icons.Default.AutoAwesome,
+                    onClick = {
+                        if (!isRecalibratingCast) {
+                            viewModel.recalibrateCastFromAllMessages(bot.id) { res ->
+                                res.onSuccess { info ->
+                                    coroutineScope.launch {
+                                        loadedCastMembers = try {
+                                            viewModel.getCastMembersForBot(bot.id).filter { !it.isBlacklisted }
+                                        } catch (ce: kotlinx.coroutines.CancellationException) {
+                                            throw ce
+                                        } catch (_: Exception) {
+                                            loadedCastMembers
+                                        }
+                                    }
+                                    val modeTag = if (info.usedAi) "Hibrit AI" else "Yerel Tarama"
+                                    val cleanedTotal = info.removedFalsePositives + info.mergedDuplicates
+                                    val detail = buildString {
+                                        append("+${info.addedCount} yeni")
+                                        if (info.updatedCount > 0) append(", ${info.updatedCount} güncellendi")
+                                        if (cleanedTotal > 0) append(", $cleanedTotal temizlendi")
+                                        append(" · Toplam ${info.totalActiveCastCount} ($modeTag)")
+                                    }
+                                    Toast.makeText(
+                                        context,
+                                        "Kadro düzenlendi: $detail ✨",
+                                        Toast.LENGTH_LONG
+                                    ).show()
+                                }.onFailure {
+                                    Toast.makeText(
+                                        context,
+                                        "Karakter kadrosu şu an taranamadı, lütfen tekrar deneyin.",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                }
+                            }
+                        }
+                    },
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("emotion_studio_recalibrate_cast_btn")
+                )
+            }
             Row(
                 modifier = Modifier
                     .fillMaxWidth()

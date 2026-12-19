@@ -1123,6 +1123,37 @@ class EmochiViewModel @JvmOverloads constructor(
         }
     }
 
+    private val _isRecalibratingCast = MutableStateFlow(false)
+    val isRecalibratingCast: StateFlow<Boolean> = _isRecalibratingCast.asStateFlow()
+
+    fun recalibrateCastFromAllMessages(
+        botId: String,
+        onDone: (Result<EmochiRepository.CastRecalibrationResult>) -> Unit = {}
+    ) {
+        if (_isRecalibratingCast.value) return
+        viewModelScope.launch {
+            _isRecalibratingCast.value = true
+            try {
+                val res = repository.recalibrateCastFromAllMessages(botId)
+                if (res != null) {
+                    if (_pendingCastMember.value?.botId == botId) {
+                        _pendingCastMember.value = null
+                    }
+                    checkForPendingCastMembers(botId)
+                    onDone(Result.success(res))
+                } else {
+                    onDone(Result.failure(IllegalStateException("Sohbet bulunamadı")))
+                }
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                onDone(Result.failure(e))
+            } finally {
+                _isRecalibratingCast.value = false
+            }
+        }
+    }
+
     data class MemoryCommitNotice(
         val id: Long = System.currentTimeMillis(),
         val title: String,
